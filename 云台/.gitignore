@@ -1,0 +1,25 @@
+# Keil MDK 编译产物：可由源码重新生成，不入仓库
+*.o
+*.crf
+*.d
+*.dep
+*.lst
+*.axf
+*.hex
+*.map
+*.htm
+*.uvguix.*
+*.sct
+MDK-ARM/**/*.o
+MDK-ARM/**/*.crf
+MDK-ARM/**/*.d
+
+# 厂商资料压缩包 / 预编译库：体积大，按需从网盘或厂商处获取
+*.rar
+*.lib
+*.a
+
+# 系统/编辑器临时文件
+Thumbs.db
+*.bak
+*.tmp
