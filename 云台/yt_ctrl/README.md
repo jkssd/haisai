@@ -107,18 +107,46 @@ APP_Motor_Task();        /* 非阻塞 tick：每 200ms 发一次读位置请求 
 
 ---
 
-## 6. 编译与下载
+## 6. K230 复位后的链路自愈
+
+K230 会自己复位（硬件看门狗、supervisor、掉电重启）。复位会重建 CDC 实例，
+主机这边所有挂在这个实例上的东西（未完成的 IN 传输、DTR 状态、收到一半的字节）
+全部作废。处理不好就会出现「K230 一复位，STM32 再也不响应坐标」——这就是曾经
+最难查的 bug。现在的防护有四层：
+
+| 层 | 机制 | 位置 |
+|----|------|------|
+| 链路 | 每次 READY 边沿清空队列 + 递增 `s_link_gen`；READY 前先丢弃挂起的传输 | `bsp_usb_cdc.c` |
+| 传输 | 每秒重发一次 `SET_CONTROL_LINE_STATE`（DTR/RTS），把静默复位的对端唤醒；连续失败 3 次判定链路已死，强制 `USBH_ReEnumerate()` | `bsp_usb_cdc.c` |
+| 解析 | 收到 `$` 就丢弃缓冲区重新起帧，复位时的启动日志/半截帧不会污染后续帧 | `protocol_target.c` |
+| 应用 | 发现 `BSP_USB_CDC_LinkGen()` 变化就 Reset 解析器、清队列、灭 LED | `app_target.c` |
+
+注意**不能**用「多久没收到数据」当故障判据：K230 没识别到目标时本来就不发任何东西，
+CDC bulk IN 那时一直回 NAK，是正常空闲状态。按静默判故障会导致每两秒重枚举一次，
+比原 bug 更糟。
+
+**K230 端**配合的改动：
+- `send_target_line()` 遇到发送超时只暂停 2 秒再试探，不再像以前那样永久关闭坐标发送；
+- `verbose_log` 默认 false，启动日志/HTTP 报错/traceback 不再挤进坐标帧那条 USB-CDC；
+- WiFi 掉线时 `_pick_ssid()` 不再调阻塞的 `w.scan()`（一次扫描会卡住整个网络栈，
+  表现为掉线时画面卡顿），重连失败按 5s→30s 退避；
+- supervisor 只在**有客户端在看**时才把低帧率当故障复位，没人连的时候帧率低是正常的，
+  以前不区分，网络一掉就 reset，等于主动制造断链。
+
+---
+
+## 7. 编译与下载
 
 - Keil MDK-ARM（ARMCC V5.06 update 5），打开 `MDK-ARM/yt_ctrl.uvprojx` 直接 Build
 - 命令行：`UV4.exe -b MDK-ARM\yt_ctrl.uvprojx -j0 -o build.log`
 - 下载可用 ST-Link（SWD）：`-c port=SWD mode=HOTPLUG` 可避免复位打断 USB 枚举
-- 当前资源占用：Code≈18.4KB，RO-data≈460B，RW-data≈112B，ZI-data≈4.8KB
+- 当前资源占用：Code≈18.9KB，RO-data≈460B，RW-data≈124B，ZI-data≈4.8KB
 
 > 改动 `.uvprojx` 或让 CubeMX 重新 Generate Code 之前**先关掉 Keil**，否则 Keil 会用内存里的旧状态覆盖工程文件。
 
 ---
 
-## 7. PC 端联调工具
+## 8. PC 端联调工具
 
 `tools/` 下（需要 `pip install pyserial`）：
 
@@ -126,7 +154,7 @@ APP_Motor_Task();        /* 非阻塞 tick：每 200ms 发一次读位置请求 
 |------|------|
 | `pc_target_sender.py` | PC 冒充 K230 往 STM32 发坐标帧，测 LED 亮灭 |
 | `k230_to_stm32_bridge.py` | 把 K230 的 COM 口数据过滤后转发给 STM32 的 COM 口 |
-| `test_target_frame.py` | 帧生成/解析的纯主机侧自测（含反例） |
+| `test_target_frame.py` | 帧生成/解析的纯主机侧自测（含反例 + 复位重同步用例） |
 
 ```bash
 python tools/pc_target_sender.py --list

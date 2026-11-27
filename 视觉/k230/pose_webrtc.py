@@ -217,28 +217,40 @@ def build_target_line(targets, width, height):
 #
 # A background thread was tried before and made things worse: concurrent
 # print() while VENC/Display runs corrupts the media pipeline on CanMV
-# (花屏/闪屏). So we stay single-threaded and instead detect the stall:
-# one slow print is tolerated, then telemetry is disabled for good.
+# (花屏/闪屏). So we stay single-threaded and instead detect the stall.
+#
+# IMPORTANT: a stall used to set _tx_off permanently, so a single hiccup (or a
+# STM32 reset) silently killed telemetry for the rest of the run -- the host
+# then never receives coordinates again even though the link is healthy. Now a
+# stall only backs off for a while: after _TX_COOLDOWN_MS we probe again with
+# one frame, and resume normally as soon as a send is fast.
 _TX_STALL_MS = 100        # a single frame must never take longer than this
-_tx_off = False
+_TX_COOLDOWN_MS = 2000    # after a stall, wait this long before probing again
+_tx_off_until = 0         # ticks until which sending is suspended (0 = active)
 
 
 def send_target_line(line):
-    """Send one ASCII frame; auto-disables telemetry if the host stalls."""
-    global _tx_off
-    if line is None or _tx_off:
+    """Send one ASCII frame; backs off (but never gives up) if the host stalls."""
+    global _tx_off_until
+    if line is None:
         return False
+
+    now = time.ticks_ms()
+    if _tx_off_until and time.ticks_diff(now, _tx_off_until) < 0:
+        return False          # still cooling down, skip this frame
+    _tx_off_until = 0
 
     t0 = time.ticks_ms()
     try:
         print(line)
     except Exception:
-        _tx_off = True
+        _tx_off_until = time.ticks_add(now, _TX_COOLDOWN_MS)
         return False
     dt = time.ticks_diff(time.ticks_ms(), t0)
     if dt > _TX_STALL_MS:
-        # Host is not draining -> stop forever so the screen stays healthy.
-        _tx_off = True
+        # Host is not draining right now (resetting / re-enumerating).
+        # Suspend for a while, then probe again -- do NOT disable for good.
+        _tx_off_until = time.ticks_add(time.ticks_ms(), _TX_COOLDOWN_MS)
         return False
     return True
 
@@ -481,7 +493,7 @@ def run():
         log("Net: watchdog start failed %s" % (e,))
 
     # 主循环心跳（不要叫 alive：检测代码里 alive 是跟踪列表）
-    hb = {"t": time.ticks_ms(), "fps": 30.0, "low": 0}
+    hb = {"t": time.ticks_ms(), "fps": 30.0, "low": 0, "cli": 0}
 
     # 硬件看门狗：能救回多线程在 C 层一起死锁的情况（软件监管线程救不了）
     wdt = None
@@ -504,8 +516,14 @@ def run():
                 except Exception:
                     pass
                 return
-            # 卡到几乎不动的状态（ICE 死会话抢 CPU 时就是这样）也要能自愈
-            if hb["fps"] < 8:
+            # 卡到几乎不动的状态（ICE 死会话抢 CPU 时就是这样）也要能自愈。
+            # 但只有「有客户端在看」时才把低帧率当成故障：WiFi 断了、没人连的时候
+            # 帧率本来就低，那是正常状态，不是死锁。以前不区分，网络一掉就 reset，
+            # 每次复位都会打断 USB 链路、并往 CDC 里灌一堆启动日志，
+            # STM32 那边看到的就是「坐标突然没了、而且再也收不到」。
+            if hb.get("cli", 0) <= 0:
+                hb["low"] = 0
+            elif hb["fps"] < 8:
                 hb["low"] += 1
             else:
                 hb["low"] = 0
@@ -919,6 +937,10 @@ def run():
                 dt = time.ticks_diff(now, t_stat) / 1000.0
                 cur_fps = frames / dt
                 hb["fps"] = cur_fps
+                try:
+                    hb["cli"] = server.connected_count()
+                except Exception:
+                    hb["cli"] = 0
                 log("STAT fps=%.1f scr=%.1f tx=%.0f tgt=%d sess=%d st=%s H=%d I=%d rssi=%s/%d"
                       " | snap=%d img=%d ai=%d(/%d) draw=%d csc=%d feed=%d show=%d"
                       " get=%d send=%d ms" %

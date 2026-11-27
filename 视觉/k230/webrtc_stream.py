@@ -68,6 +68,10 @@ DEFAULTS = {
     "rssi_high": -62,
     "rssi_low_n": 2,
     "rssi_high_n": 6,
+    # stdout shares the USB-CDC link with the coordinate frames, so the default
+    # must be silent: boot/banner output would otherwise interleave with the
+    # frame stream and confuse the STM32. Set true only when debugging.
+    "verbose_log": False,
 }
 
 NEGOTIATION_TIMEOUT_MS = 10000
@@ -95,6 +99,30 @@ PEER_IDLE_DROP_MS = 20000     # 这么久没成功发送过就踢掉（僵尸会
 PEER_REAP_EVERY_MS = 2000     # 主循环里多久跑一次 reap
 
 
+# --- stdout discipline ------------------------------------------------------
+# stdout IS the USB-CDC link that carries the "$P,..." target frames to the
+# STM32. Anything else printed here (boot banner, "config: loaded ...", HTTP
+# bind errors, reconnect notices, tracebacks) lands in the middle of that byte
+# stream. The STM32 parser resyncs on '$' so a stray line cannot corrupt a
+# frame, but a burst of chat still costs link time at the exact moment the
+# board is rebooting -- which is when the host is already confused.
+#
+# So: everything stays silent unless verbose logging is explicitly enabled.
+# Set False here so _log() works during config loading; the real value from
+# the config file is applied right after.
+VERBOSE = False
+
+
+def _log(*args):
+    """Print only when verbose logging is on (off by default)."""
+    if not VERBOSE:
+        return
+    try:
+        print(*args)
+    except Exception:
+        pass
+
+
 def load_config():
     cfg = dict(DEFAULTS)
     # 板上的 webrtc_config.json 可能被解释器占用（EBUSY/EPERM）改不动，
@@ -111,15 +139,15 @@ def load_config():
         try:
             user = json.loads(raw)
         except Exception as e:
-            print("config: %s parse fail (%s)" % (path, e))
+            _log("config: %s parse fail (%s)" % (path, e))
             continue
         if isinstance(user, dict):
             for k, v in user.items():
                 if k in cfg:
                     cfg[k] = v
                 else:
-                    print("config: unknown key %s (ignored)" % k)
-            print("config: loaded %s" % path)
+                    _log("config: unknown key %s (ignored)" % k)
+            _log("config: loaded %s" % path)
         break
     return cfg
 
@@ -135,6 +163,8 @@ VIDEO_CODEC = CFG["codec"]
 TARGET_FPS = int(CFG.get("fps") or 0)
 GOP_LEN = int(CFG.get("gop") or 30)
 frame_interval_ms = int(1000.0 / TARGET_FPS) if TARGET_FPS > 0 else 0
+
+VERBOSE = bool(CFG.get("verbose_log", False))
 
 PAGE = b"""<!doctype html>
 <html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
@@ -363,40 +393,40 @@ def _apply_default_dev(itf, tag):
     try:
         cur = network.get_default_dev()
     except Exception as e:
-        print("Net: get_default_dev failed %s" % (e,))
+        _log("Net: get_default_dev failed %s" % (e,))
 
     name = None
     try:
         name = network.get_netdev_name(itf)
     except Exception as e:
-        print("Net: get_netdev_name failed %s" % (e,))
+        _log("Net: get_netdev_name failed %s" % (e,))
     if not name:
         name = "wlan0ap" if itf == network.AP_IF else "wlan0"
 
     if cur == name:
-        print("Net: default dev already %s [%s]" % (name, tag))
+        _log("Net: default dev already %s [%s]" % (name, tag))
         return name
 
     ok = False
     try:
         ok = network.set_default_dev(name)
     except Exception as e:
-        print("Net: set_default_dev(%s) error %s" % (name, e))
+        _log("Net: set_default_dev(%s) error %s" % (name, e))
 
     now = None
     try:
         now = network.get_default_dev()
     except Exception:
         pass
-    print("Net: default dev %s -> %s (set %s, now %s) [%s]"
+    _log("Net: default dev %s -> %s (set %s, now %s) [%s]"
           % (cur, name, ok, now, tag))
 
     if now is None and cur is not None:
         try:
             network.set_default_dev(cur)
-            print("Net: set failed, reverted default dev to %s" % (cur,))
+            _log("Net: set failed, reverted default dev to %s" % (cur,))
         except Exception as e:
-            print("Net: revert default dev failed %s" % (e,))
+            _log("Net: revert default dev failed %s" % (e,))
     return now or cur
 
 
@@ -421,7 +451,7 @@ def _start_ap():
     ap.config(ssid=CFG["ap_ssid"], key=CFG["ap_key"])
     time.sleep(2)
     ip = ap.ifconfig()[0]
-    print("Net: AP mode ssid=%s ip=%s" % (CFG["ap_ssid"], ip))
+    _log("Net: AP mode ssid=%s ip=%s" % (CFG["ap_ssid"], ip))
     # 必须设置默认网卡为 wlan0ap，否则发包没有可用的出口网卡
     _apply_default_dev(network.AP_IF, "ap")
     return ip
@@ -467,15 +497,15 @@ def setup_network():
                 target = exact
             elif loose is not None:
                 target = loose
-                print("Net: SSID exact miss, using close %r" % (loose,))
+                _log("Net: SSID exact miss, using close %r" % (loose,))
         except Exception as e:
-            print("Net: scan failed %s" % (e,))
+            _log("Net: scan failed %s" % (e,))
         if not target:
             if mode == "auto":
-                print("Net: no ssid configured, falling back to AP")
+                _log("Net: no ssid configured, falling back to AP")
                 return _start_ap()
             raise RuntimeError("没有配置 ssid，cannot connect")
-        print("Net: connecting %r ..." % (target,))
+        _log("Net: connecting %r ..." % (target,))
         try:
             w.disconnect()
         except Exception:
@@ -484,7 +514,7 @@ def setup_network():
         try:
             w.connect(target, pwd)
         except Exception as e:
-            print("Net: connect error %s" % (e,))
+            _log("Net: connect error %s" % (e,))
         # auto 模式少等一会儿，尽快回退到 AP
         _wait = 30 if mode == "auto" else 80
         for _ in range(_wait):
@@ -493,19 +523,19 @@ def setup_network():
             time.sleep_ms(500)
     if not w.isconnected():
         if mode == "auto":
-            print("Net: STA timeout, falling back to AP")
+            _log("Net: STA timeout, falling back to AP")
             # 注意：这里不要调用 w.active(False)，RT-Smart 上关网卡再开 AP 会死锁
             return _start_ap()
         raise RuntimeError("WiFi 连接超时")
     ifconf = w.ifconfig()
-    print("Net: STA ip=%s gw=%s rssi=%s" % (ifconf[0], ifconf[2], w.status("rssi") if hasattr(w, "status") else "?"))
+    _log("Net: STA ip=%s gw=%s rssi=%s" % (ifconf[0], ifconf[2], w.status("rssi") if hasattr(w, "status") else "?"))
     # 和 AP 模式保持一致：不要动默认网卡。
     # 实测 STA 模式下调用 set_default_dev('wlan0') 后，TCP 还能通（HTTP 页面正常），
     # 但 libpeer 的 UDP/ICE 会打不通，协商一直停在 checking 然后 failed。
     if CFG.get("set_default_dev"):
         _apply_default_dev(network.STA_IF, "sta")
     else:
-        print("Net: STA skip default dev set (same as AP)")
+        _log("Net: STA skip default dev set (same as AP)")
     return ifconf[0]
 
 
@@ -555,13 +585,13 @@ class SignalingServer:
                     self.poll.register(listener, select.POLLIN)
                 except OSError as error:
                     listener.close()
-                    print("HTTP bind failed %s: %s" % (ip, error))
+                    _log("HTTP bind failed %s: %s" % (ip, error))
                     continue
                 self.listeners[listener] = ip
                 if self.access_token:
-                    print("Stream: http://%s:%d/?token=%s" % (ip, HTTP_PORT, self.access_token))
+                    _log("Stream: http://%s:%d/?token=%s" % (ip, HTTP_PORT, self.access_token))
                 else:
-                    print("Stream: http://%s:%d/" % (ip, HTTP_PORT))
+                    _log("Stream: http://%s:%d/" % (ip, HTTP_PORT))
             if not self.listeners:
                 raise RuntimeError("No available HTTP listen address")
             self.done.acquire()
@@ -655,10 +685,13 @@ class SignalingServer:
                 response = self.handle(*request, connection["address"], connection["local"])
                 send_response(client, *response)
         except OSError as error:
-            if not error.args or error.args[0] not in (32, 104):
+            if VERBOSE and (not error.args or error.args[0] not in (32, 104)):
                 sys.print_exception(error)
         except BaseException as error:
-            sys.print_exception(error)
+            # 绝不能无条件 print：stdout 就是给 STM32 送坐标的那条 USB-CDC，
+            # 一次 traceback 就会插进帧流里。只有开了 verbose_log 才输出。
+            if VERBOSE:
+                sys.print_exception(error)
             try:
                 send_response(client, "500 Internal Server Error", "text/plain", b"signaling failed")
             except OSError:
@@ -708,13 +741,13 @@ class SignalingServer:
         if method == "OPTIONS":
             return "204 No Content", "text/plain", b"", None
         if method == "GET" and route == "/":
-            print("PAGE from %s" % (client_ip,))
+            _log("PAGE from %s" % (client_ip,))
             _slog("PAGE %s" % (client_ip,))
             return "200 OK", "text/html", PAGE, None
         if method == "GET" and route in ("/near", "/mid", "/far", "/micro"):
             # 一键切换画质档：手机浏览器直接访问即可
             self.requested_profile = route[1:]
-            print("Profile switch request: %s" % self.requested_profile)
+            _log("Profile switch request: %s" % self.requested_profile)
             return ("200 OK", "text/plain",
                     ("切换到 %s 档\n" % self.requested_profile).encode(), None)
         if method == "GET" and route == "/status":
@@ -760,7 +793,7 @@ class SignalingServer:
             except Exception as error:
                 return ("500 Internal Server Error", "text/plain",
                         ("write failed: %s\n" % (error,)).encode(), None)
-            print("OTA: %s updated %d bytes" % (target, len(body)))
+            _log("OTA: %s updated %d bytes" % (target, len(body)))
             return ("200 OK", "text/plain",
                     ("%s %d bytes\n" % (target, len(body))).encode(), None)
         if method == "GET" and route == "/reboot":
@@ -812,7 +845,7 @@ class SignalingServer:
             except BaseException:
                 peer.close()
                 raise
-            print("Session %s: %s -> %s (offer %d bytes, state %s)"
+            _log("Session %s: %s -> %s (offer %d bytes, state %s)"
                   % (session_id[:8], local_ip, client_ip, len(offer), _state_name(peer)))
             _slog("OFFER %s local=%s client=%s %d bytes" %
                   (session_id[:8], local_ip, client_ip, len(offer)))
@@ -848,7 +881,7 @@ class SignalingServer:
         _dump_candidates(body.decode(), "answer")
         peer.set_remote_description(answer)
         st = peer.state()
-        print("Session %s: answer %d bytes (mDNS %d) -> state %s"
+        _log("Session %s: answer %d bytes (mDNS %d) -> state %s"
               % (session_id[:8], len(body), n_mdns, _state_name(peer)))
         _slog("ANSWER %s %d bytes mdns=%d state=%s ip=%s" %
               (session_id[:8], len(body), n_mdns, _state_name(peer), client_ip))
@@ -1013,7 +1046,7 @@ def _dump_candidates(sdp, tag):
                 proto = f[2] if len(f) > 2 else "?"
                 if "%s/%s" % (ip, proto) not in ips:
                     ips.append("%s/%s" % (ip, proto))
-    print("%s candidates(%d): %s" % (tag, len(ips), ",".join(ips[:8]) if ips else "none"))
+    _log("%s candidates(%d): %s" % (tag, len(ips), ",".join(ips[:8]) if ips else "none"))
 
 
 def _self_check(ip, port):
@@ -1025,17 +1058,24 @@ def _self_check(ip, port):
         s.send(b"GET / HTTP/1.0\r\nHost: k230\r\n\r\n")
         head = s.recv(64)
         s.close()
-        print("Selfcheck: http://%s:%d/ -> %r" % (ip, port, head[:24]))
+        _log("Selfcheck: http://%s:%d/ -> %r" % (ip, port, head[:24]))
     except Exception as e:
-        print("Selfcheck failed: %s %s (no listener on %s:%d)" % (type(e).__name__, e, ip, port))
+        _log("Selfcheck failed: %s %s (no listener on %s:%d)" % (type(e).__name__, e, ip, port))
 
 
 def _pick_ssid(w, want):
-    """用扫描结果里的原始 SSID（驱动可能返回 bytes），避免中文编码不匹配。"""
-    target = want
+    """Return the SSID to connect to.
+
+    IMPORTANT: w.scan() is a *blocking* radio operation that takes seconds and
+    stalls the whole network stack -- on RT-Smart it also starves the media
+    pipeline, which shows up as the video stuttering every time the link drops
+    and the watchdog tries to reconnect. So we never scan if an SSID is already
+    configured; we just use it.
+    """
+    if want:
+        return want
+
     try:
-        exact = None
-        loose = None
         for ap in w.scan():
             try:
                 s = ap.ssid
@@ -1043,20 +1083,11 @@ def _pick_ssid(w, want):
                 continue
             if isinstance(s, bytes):
                 s = s.decode("utf-8", "replace")
-            if not s:
-                continue
-            if s == want:
-                exact = s
-                break
-            if loose is None and want and (want in s or s in want):
-                loose = s
-        if exact is not None:
-            target = exact
-        elif loose is not None:
-            target = loose
+            if s:
+                return s
     except Exception as e:
-        print("Net: scan failed %s" % (e,))
-    return target
+        _log("Net: scan failed %s" % (e,))
+    return None
 
 
 def _wifi_watchdog(state):
@@ -1065,19 +1096,32 @@ def _wifi_watchdog(state):
     注意：网卡对象必须只创建一次。每轮循环都调用 network.WLAN(...) 会重新初始化
     网卡对象，导致wireless driver周期性停顿——实测表现为每 4~5 秒出现一次 600ms 的 RTT
     尖峰，画面跟着卡顿花屏。这里改成循环外创建、循环内只读状态。
+
+    掉线卡顿的真正来源是 w.scan()：它是阻塞式射频操作，要好几秒，期间整个网络栈
+    停摆、媒体管线被饿死 —— 外部看到的就是「一掉线画面就卡住」。所以只在确实
+    没有配置 SSID 时才扫描（见 _pick_ssid），平时直接重连已知 SSID。
+
+    另外重连要退避：一直每 5 秒猛敲一次 connect，会在信号弱时反复打断射频，
+    反而让画面持续抖。失败越多次，等得越久（最长 30 秒）。
     """
     w = None
     try:
         w = network.WLAN(network.STA_IF, _wlan_device())
     except Exception as e:
-        print("Net: watchdog WLAN handle failed %s" % (e,))
+        _log("Net: watchdog WLAN handle failed %s" % (e,))
         return
 
+    backoff_ms = 5000
     while not state["stop"]:
         try:
             if CFG["mode"] in ("sta", "auto") and not w.isconnected():
-                print("Net: link down, reconnecting...")
+                _log("Net: link down, reconnecting...")
                 target = _pick_ssid(w, CFG["ssid"])
+                if not target:
+                    _log("Net: no ssid to retry, waiting %d ms" % backoff_ms)
+                    time.sleep_ms(backoff_ms)
+                    backoff_ms = min(backoff_ms * 2, 30000)
+                    continue
                 try:
                     w.disconnect()
                 except Exception:
@@ -1086,18 +1130,22 @@ def _wifi_watchdog(state):
                 try:
                     w.connect(target, CFG["password"])
                 except Exception as e:
-                    print("Net: connect error %s" % (e,))
+                    _log("Net: connect error %s" % (e,))
                 for _ in range(40):
                     if w.isconnected():
                         break
                     time.sleep_ms(500)
                 if w.isconnected():
-                    print("Net: reconnected ip=%s" % (w.ifconfig()[0],))
+                    _log("Net: reconnected ip=%s" % (w.ifconfig()[0],))
+                    backoff_ms = 5000
                 else:
-                    print("Net: reconnect failed, retry in 5s")
+                    _log("Net: reconnect failed, retry in %d ms" % backoff_ms)
+                    time.sleep_ms(backoff_ms)
+                    backoff_ms = min(backoff_ms * 2, 30000)
+                    continue
         except Exception as e:
-            print("Net: watchdog error %s" % (e,))
-        time.sleep(5)
+            _log("Net: watchdog error %s" % (e,))
+        time.sleep_ms(backoff_ms)
 
 
 def run():
@@ -1145,16 +1193,16 @@ def run():
         encoder.Start()
         sensor.run()
         server.start()
-        print("Enc: %s %dx%d %d kbit/s" % (VIDEO_CODEC, width, HEIGHT, BIT_RATE))
+        _log("Enc: %s %dx%d %d kbit/s" % (VIDEO_CODEC, width, HEIGHT, BIT_RATE))
         _self_check(ip, HTTP_PORT)
 
         # 后台看门狗：热点重启/信号抖动时自动重连
         wd_state = {"stop": False}
         try:
             _thread.start_new_thread(_wifi_watchdog, (wd_state,))
-            print("Net: watchdog started")
+            _log("Net: watchdog started")
         except Exception as e:
-            print("Net: watchdog start failed %s" % (e,))
+            _log("Net: watchdog start failed %s" % (e,))
 
         stream = StreamData()
         parameter_sets = None
@@ -1164,7 +1212,7 @@ def run():
                 raise RuntimeError("signaling stopped")
             if server.reboot_at is not None and \
                     time.ticks_diff(time.ticks_ms(), server.reboot_at) >= 0:
-                print("OTA: /reboot received, resetting")
+                _log("OTA: /reboot received, resetting")
                 import machine
                 machine.reset()
             if server.need_keyframe():
@@ -1193,7 +1241,7 @@ def run():
             now = time.ticks_ms()
             if time.ticks_diff(now, t_stat) >= STATS_EVERY_MS:
                 dt = time.ticks_diff(now, t_stat) / 1000.0
-                print("STAT fps=%.1f tx=%.0f kbit/s sess=%d state=%s" %
+                _log("STAT fps=%.1f tx=%.0f kbit/s sess=%d state=%s" %
                       (frames / dt, sent_bytes * 8 / dt / 1000.0,
                        server.connected_count(), server.session_states()))
                 server.stats = {"fps": frames / dt,
@@ -1205,7 +1253,7 @@ def run():
     except KeyboardInterrupt:
         pass
     finally:
-        print("Shutting down...")
+        _log("Shutting down...")
         if server is not None:
             server.close()
         if sensor is not None:
@@ -1215,7 +1263,7 @@ def run():
         if encoder is not None and encoder.chn >= 0:
             encoder.Stop()
             encoder.Destroy()
-        print("Stopped")
+        _log("Stopped")
 
 
 if __name__ == "__main__":

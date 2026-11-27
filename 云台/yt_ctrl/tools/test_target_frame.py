@@ -147,6 +147,44 @@ def parse(line):
     return [parse_segment(s) for s in segs]
 
 
+class StreamParser(object):
+    """Byte-for-byte equivalent of protocol_target.c (ParseByte + ParseLine).
+
+    Mirrors the '$' resync rule: a '$' always starts a new frame, so whatever
+    was buffered before it is discarded.
+    """
+
+    def __init__(self):
+        self.buf = ""
+
+    def feed(self, byte):
+        if byte in "\r\n":
+            line, self.buf = self.buf, ""
+            if line:
+                return parse(line)
+            return None
+        if byte == "$":
+            self.buf = "$"
+            return None
+        if " " <= byte < "\x7f":
+            if len(self.buf) < LINE_MAX - 1:
+                self.buf += byte
+            else:
+                self.buf = ""
+        else:
+            self.buf = ""
+        return None
+
+    def feed_str(self, text):
+        """Feed a whole chunk; return the frames completed inside it."""
+        out = []
+        for ch in text:
+            r = self.feed(ch)
+            if r is not None:
+                out.append(r)
+        return out
+
+
 def main():
     ok = True
     print("=== 3 circles ===")
@@ -190,6 +228,36 @@ def main():
         good = r is None
         ok &= good
         print("  %-40s %s" % (repr(b)[:40], "OK" if good else "FAIL"))
+
+    # --- stream-level tests: the K230 resets mid-frame and spits boot text ---
+    print("\n=== resync on '$' (K230 reboot) ===")
+    frame = gen([{"bull": (320, 240), "src": "B", "rel": 0.66}])
+    expect = [(0, 0, 0, 0, "N"), (1, 1, 320, 240, "B"), (2, 0, 0, 0, "N")]
+
+    cases = [
+        ("clean frame", frame + "\r\n"),
+        # K230 died half way through a frame, then booted and sent a good one
+        ("truncated then good", "$P,0,320,24" + frame + "\r\n"),
+        # boot banner glued straight onto a partial old frame
+        ("banner between", "$P,0,32" + "CanMV K230 boot ok\r\n" + frame + "\r\n"),
+        # boot banner before the frame, no newline in between
+        ("banner prefix", "MPY: soft reboot" + frame + "\r\n"),
+        # garbage that itself contains a rejected header
+        ("old header", "$P,0,1,1,B*00\r\n" + frame + "\r\n"),
+    ]
+    for name, stream in cases:
+        p = StreamParser()
+        got = p.feed_str(stream)
+        good = got and got[-1] == expect
+        ok &= bool(good)
+        print("  %-22s frames=%-2d last=%s" % (name, len(got), "OK" if good else "FAIL"))
+
+    print("\n=== no frame when nothing detected ===")
+    p = StreamParser()
+    got = p.feed_str("CanMV boot\r\nNet: link down\r\n")
+    good = (len(got) == 0)
+    ok &= good
+    print("  %-22s frames=%d %s" % ("pure boot noise", len(got), "OK" if good else "FAIL"))
 
     print("\nAll pass" if ok else "\nFAILURES")
 

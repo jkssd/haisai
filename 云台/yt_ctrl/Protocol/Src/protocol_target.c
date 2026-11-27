@@ -186,10 +186,37 @@ uint8_t Protocol_Target_ParseByte(uint8_t ch, TargetInfo_t *out)
     return 0U;
   }
 
+  /*
+   * Resync on the frame delimiter.
+   *
+   * The K230 reboots on its own watchdog and dumps its boot banner on the very
+   * same USB-CDC link that carries the frames. It can also reset mid-frame, so
+   * we may be holding a half-received "$P,0,320,..." when unrelated text
+   * starts arriving. Simply appending to the buffer concatenates the two and
+   * every subsequent frame inherits the corruption.
+   *
+   * '$' can never appear inside a valid frame body, so its arrival always means
+   * "a new frame starts here": throw away whatever was buffered and restart.
+   */
+  if (ch == '$')
+  {
+    s_line[0] = (char)ch;
+    s_line_len = 1U;
+    return 0U;
+  }
+
   if (ch >= 0x20U && ch < 0x7FU)
   {
-    if (s_line_len < (TARGET_LINE_MAX - 1U)) { s_line[s_line_len++] = (char)ch; }
-    else { s_line_len = 0U; }
+    if (s_line_len < (TARGET_LINE_MAX - 1U))
+    {
+      s_line[s_line_len++] = (char)ch;
+    }
+    else
+    {
+      /* Overlong line: it cannot be a valid frame. Drop it and wait for the
+       * next '$' rather than resuming in the middle of the garbage. */
+      s_line_len = 0U;
+    }
   }
   else
   {

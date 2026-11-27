@@ -7,6 +7,13 @@
   * @details STM32 is the USB host, K230 is the USB CDC device.
   *          Call BSP_USB_CDC_Task() from the main loop to drive reception;
   *          the protocol layer fetches bytes via BSP_USB_CDC_GetChar().
+  *
+  *          The link is expected to be flaky: the K230 reboots on its own
+  *          watchdog, drops off the bus, re-enumerates and starts a brand-new
+  *          CDC instance. Everything tied to the old instance (pending IN
+  *          transfer, DTR state, half-received bytes) must be discarded when
+  *          that happens, otherwise the host keeps waiting on a transfer that
+  *          will never complete and stops receiving for good.
   ******************************************************************************
   */
 /* USER CODE END Header */
@@ -43,6 +50,20 @@ uint32_t BSP_USB_CDC_RxBytes(void);
 
 /** DTR/RTS request state: 0=idle 1=busy 2=done 3=failed (diagnostics). */
 uint8_t BSP_USB_CDC_DtrState(void);
+
+/** Drop everything buffered for the current link. */
+void BSP_USB_CDC_Flush(void);
+
+/**
+  * @brief  Link generation counter.
+  * @note   Incremented every time the K230 finishes a (re-)enumeration.
+  *         Upper layers compare it against a saved copy to detect that the
+  *         peer was rebooted and their own state is stale.
+  */
+uint8_t BSP_USB_CDC_LinkGen(void);
+
+/** How many times a stalled IN transfer was force-restarted (diagnostics). */
+uint16_t BSP_USB_CDC_Recoveries(void);
 
 #ifdef __cplusplus
 }
