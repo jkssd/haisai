@@ -13,6 +13,8 @@
 MDK-ARM/**/*.o
 MDK-ARM/**/*.crf
 MDK-ARM/**/*.d
+*.lnp
+*.build_log.htm
 
 # 厂商资料压缩包 / 预编译库：体积大，按需从网盘或厂商处获取
 *.rar

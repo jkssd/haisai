@@ -1,5 +1,5 @@
 # -*- coding: utf-8 -*-
-"""K230 无线图传（WebRTC + 硬件 H.264）。
+"""K230 WebRTC stream（WebRTC + 硬件 H.264）。
 
 基于 CanMV 官方 examples/02-Media/webrtc_camera.py，改成可配置的正式版本：
 
@@ -111,15 +111,15 @@ def load_config():
         try:
             user = json.loads(raw)
         except Exception as e:
-            print("config: %s 解析失败（%s）" % (path, e))
+            print("config: %s parse fail (%s)" % (path, e))
             continue
         if isinstance(user, dict):
             for k, v in user.items():
                 if k in cfg:
                     cfg[k] = v
                 else:
-                    print("config: 未知键 %s（已忽略）" % k)
-            print("config: 已加载 %s" % path)
+                    print("config: unknown key %s (ignored)" % k)
+            print("config: loaded %s" % path)
         break
     return cfg
 
@@ -138,7 +138,7 @@ frame_interval_ms = int(1000.0 / TARGET_FPS) if TARGET_FPS > 0 else 0
 
 PAGE = b"""<!doctype html>
 <html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
-<title>K230 无线图传</title><style>
+<title>K230 WebRTC stream</title><style>
 *{box-sizing:border-box}body{margin:0;background:#0b0b0c;color:#eee;font:14px/1.4 -apple-system,system-ui,"Segoe UI",sans-serif;height:100vh;display:flex;flex-direction:column}
 header{height:48px;flex:0 0 48px;display:flex;align-items:center;gap:12px;padding:0 14px;background:#1a1a1c;border-bottom:1px solid #2c2c30}
 header strong{margin-right:auto;font-weight:600;letter-spacing:.02em}
@@ -154,17 +154,17 @@ video{width:100%;height:100%;object-fit:contain;display:block}
 .msg{position:absolute;inset:0;display:flex;align-items:center;justify-content:center;color:#9aa0a6;font-size:15px;text-align:center;padding:24px;background:rgba(0,0,0,.6)}
 .msg.hide{display:none}
 </style></head><body>
-<header><strong>K230 无线图传</strong><span id="state">未连接</span><button id="go">连接</button></header>
+<header><strong>K230 WebRTC stream</strong><span id="state">Offline</span><button id="go">Connect</button></header>
 <div class="bar">
-<div class="m"><span>分辨率</span><b id="s-size">--</b></div>
-<div class="m"><span>接收码率</span><b id="s-kbps">--</b></div>
-<div class="m"><span>帧率</span><b id="s-fps">--</b></div>
-<div class="m"><span>累计丢包</span><b id="s-lost">--</b></div>
-<div class="m"><span>往返时延</span><b id="s-rtt">--</b></div>
-<div class="m"><span>抖动</span><b id="s-jit">--</b></div>
-<div class="m"><span>首帧耗时</span><b id="s-first">--</b></div>
+<div class="m"><span>Resolution</span><b id="s-size">--</b></div>
+<div class="m"><span>Bitrate</span><b id="s-kbps">--</b></div>
+<div class="m"><span>FPS</span><b id="s-fps">--</b></div>
+<div class="m"><span>Lost</span><b id="s-lost">--</b></div>
+<div class="m"><span>RTT</span><b id="s-rtt">--</b></div>
+<div class="m"><span>Jitter</span><b id="s-jit">--</b></div>
+<div class="m"><span>First frame</span><b id="s-first">--</b></div>
 </div>
-<main class="view"><video id="v" autoplay playsinline muted></video><div id="msg" class="msg">点击「连接」开始接收画面</div></main>
+<main class="view"><video id="v" autoplay playsinline muted></video><div id="msg" class="msg">Click Connect to start</div></main>
 <script>
 let pc=null,n=0,timer=null,last=null,t0=0,gotFirst=false;
 const $=id=>document.querySelector(id.startsWith('#')?id:'#'+id);
@@ -204,7 +204,7 @@ async function stats(){
     bytes:inb?inb.bytesReceived:0};
 }
 async function connect(){
-  const id=++n;reset();btn.disabled=true;btn.textContent='连接中';setState('协商中','warn');msg.classList.remove('hide');msg.textContent='正在与板子交换 SDP…';
+  const id=++n;reset();btn.disabled=true;btn.textContent='Connecting';setState('Negotiating','warn');msg.classList.remove('hide');msg.textContent='Exchanging SDP...';
   try{
     const offer=await fetch(api('/offer'));
     if(!offer.ok)throw new Error('offer HTTP '+offer.status);
@@ -216,16 +216,15 @@ async function connect(){
     p.onconnectionstatechange=()=>{
       if(id!==p._n)return;
       const s=p.connectionState;
-      if(s==='connected'){setState('已连接','ok');msg.classList.add('hide');btn.disabled=false;btn.textContent='重连';
+      if(s==='connected'){setState('Connected','ok');msg.classList.add('hide');btn.disabled=false;btn.textContent='Reconnect';
         if(!timer)timer=setInterval(stats,1000);stats();}
-      else if(s==='failed'){setState('连接失败','bad');msg.classList.remove('hide');msg.textContent='协商失败，请点「重连」';btn.disabled=false;btn.textContent='重连'}
-      else if(s==='disconnected'){setState('链路中断','warn')}
+      else if(s==='failed'){setState('Failed','bad');msg.classList.remove('hide');msg.textContent='Negotiation failed, click Reconnect';btn.disabled=false;btn.textContent='Reconnect'}
+      else if(s==='disconnected'){setState('Link lost','warn')}
     };
     await p.setRemoteDescription({type:'offer',sdp});
     const ans=await p.createAnswer();
     await p.setLocalDescription(ans);
-    // 等候选：以前等 iceGatheringState==='complete'，本机有多个网卡时要等到 2.5s 超时，
-    // 首帧全耗在这。其实拿到第一个候选 + 300ms 就够（板子只连一个网段）。
+    // Wait for candidates: first candidate + 300ms is enough (board has one network).
     await new Promise(r=>{
       if(p.iceGatheringState==='complete')return r();
       let done=false,t1=null,t2=null;
@@ -239,13 +238,13 @@ async function connect(){
     if(id!==n)return;
     const r2=await fetch(api('/answer?session='+encodeURIComponent(sid)),{method:'POST',body:p.localDescription.sdp});
     if(!r2.ok)throw new Error('answer HTTP '+r2.status);
-    setState('等待首帧','warn');msg.textContent='已建立，等待编码帧…';
+    setState('Waiting frame','warn');msg.textContent='Connected, waiting for frames...';
   }catch(e){
     if(id!==n)return;
-    setState('失败','bad');msg.classList.remove('hide');msg.textContent='连接失败：'+e.message;btn.disabled=false;btn.textContent='重试';
+    setState('Failed','bad');msg.classList.remove('hide');msg.textContent='Connect failed: '+e.message;btn.disabled=false;btn.textContent='Retry';
   }
 }
-vid.addEventListener('playing',()=>{if(pc)setState('播放中','ok');msg.classList.add('hide')});
+vid.addEventListener('playing',()=>{if(pc)setState('Playing','ok');msg.classList.add('hide')});
 btn.onclick=()=>{if(pc){try{pc.close()}catch(e){}pc=null;clearInterval(timer);timer=null}connect()};
 </script></body></html>"""
 
@@ -364,40 +363,40 @@ def _apply_default_dev(itf, tag):
     try:
         cur = network.get_default_dev()
     except Exception as e:
-        print("网络: get_default_dev 失败 %s" % (e,))
+        print("Net: get_default_dev failed %s" % (e,))
 
     name = None
     try:
         name = network.get_netdev_name(itf)
     except Exception as e:
-        print("网络: get_netdev_name 失败 %s" % (e,))
+        print("Net: get_netdev_name failed %s" % (e,))
     if not name:
         name = "wlan0ap" if itf == network.AP_IF else "wlan0"
 
     if cur == name:
-        print("网络: 默认网卡已是 %s [%s]" % (name, tag))
+        print("Net: default dev already %s [%s]" % (name, tag))
         return name
 
     ok = False
     try:
         ok = network.set_default_dev(name)
     except Exception as e:
-        print("网络: set_default_dev(%s) 异常 %s" % (name, e))
+        print("Net: set_default_dev(%s) error %s" % (name, e))
 
     now = None
     try:
         now = network.get_default_dev()
     except Exception:
         pass
-    print("网络: 默认网卡 %s -> %s (set 返回 %s, 当前 %s) [%s]"
+    print("Net: default dev %s -> %s (set %s, now %s) [%s]"
           % (cur, name, ok, now, tag))
 
     if now is None and cur is not None:
         try:
             network.set_default_dev(cur)
-            print("网络: 设置失败，已回退默认网卡到 %s" % (cur,))
+            print("Net: set failed, reverted default dev to %s" % (cur,))
         except Exception as e:
-            print("网络: 回退默认网卡失败 %s" % (e,))
+            print("Net: revert default dev failed %s" % (e,))
     return now or cur
 
 
@@ -422,7 +421,7 @@ def _start_ap():
     ap.config(ssid=CFG["ap_ssid"], key=CFG["ap_key"])
     time.sleep(2)
     ip = ap.ifconfig()[0]
-    print("网络: AP 模式 ssid=%s ip=%s" % (CFG["ap_ssid"], ip))
+    print("Net: AP mode ssid=%s ip=%s" % (CFG["ap_ssid"], ip))
     # 必须设置默认网卡为 wlan0ap，否则发包没有可用的出口网卡
     _apply_default_dev(network.AP_IF, "ap")
     return ip
@@ -468,15 +467,15 @@ def setup_network():
                 target = exact
             elif loose is not None:
                 target = loose
-                print("网络: SSID 精确匹配失败，用相近的 %r" % (loose,))
+                print("Net: SSID exact miss, using close %r" % (loose,))
         except Exception as e:
-            print("网络: 扫描失败 %s" % (e,))
+            print("Net: scan failed %s" % (e,))
         if not target:
             if mode == "auto":
-                print("网络: 没配置 ssid，自动退到 AP 模式")
+                print("Net: no ssid configured, falling back to AP")
                 return _start_ap()
-            raise RuntimeError("没有配置 ssid，无法连接")
-        print("网络: 连接 %r ..." % (target,))
+            raise RuntimeError("没有配置 ssid，cannot connect")
+        print("Net: connecting %r ..." % (target,))
         try:
             w.disconnect()
         except Exception:
@@ -485,7 +484,7 @@ def setup_network():
         try:
             w.connect(target, pwd)
         except Exception as e:
-            print("网络: connect 异常 %s" % (e,))
+            print("Net: connect error %s" % (e,))
         # auto 模式少等一会儿，尽快回退到 AP
         _wait = 30 if mode == "auto" else 80
         for _ in range(_wait):
@@ -494,19 +493,19 @@ def setup_network():
             time.sleep_ms(500)
     if not w.isconnected():
         if mode == "auto":
-            print("网络: STA 连接超时，自动退到 AP 模式")
+            print("Net: STA timeout, falling back to AP")
             # 注意：这里不要调用 w.active(False)，RT-Smart 上关网卡再开 AP 会死锁
             return _start_ap()
         raise RuntimeError("WiFi 连接超时")
     ifconf = w.ifconfig()
-    print("网络: STA 模式 ip=%s gw=%s rssi=%s" % (ifconf[0], ifconf[2], w.status("rssi") if hasattr(w, "status") else "?"))
+    print("Net: STA ip=%s gw=%s rssi=%s" % (ifconf[0], ifconf[2], w.status("rssi") if hasattr(w, "status") else "?"))
     # 和 AP 模式保持一致：不要动默认网卡。
     # 实测 STA 模式下调用 set_default_dev('wlan0') 后，TCP 还能通（HTTP 页面正常），
     # 但 libpeer 的 UDP/ICE 会打不通，协商一直停在 checking 然后 failed。
     if CFG.get("set_default_dev"):
         _apply_default_dev(network.STA_IF, "sta")
     else:
-        print("网络: STA 模式跳过默认网卡设置（与 AP 模式一致）")
+        print("Net: STA skip default dev set (same as AP)")
     return ifconf[0]
 
 
@@ -556,15 +555,15 @@ class SignalingServer:
                     self.poll.register(listener, select.POLLIN)
                 except OSError as error:
                     listener.close()
-                    print("HTTP bind 失败 %s: %s" % (ip, error))
+                    print("HTTP bind failed %s: %s" % (ip, error))
                     continue
                 self.listeners[listener] = ip
                 if self.access_token:
-                    print("图传地址: http://%s:%d/?token=%s" % (ip, HTTP_PORT, self.access_token))
+                    print("Stream: http://%s:%d/?token=%s" % (ip, HTTP_PORT, self.access_token))
                 else:
-                    print("图传地址: http://%s:%d/" % (ip, HTTP_PORT))
+                    print("Stream: http://%s:%d/" % (ip, HTTP_PORT))
             if not self.listeners:
-                raise RuntimeError("没有可用的 HTTP 监听地址")
+                raise RuntimeError("No available HTTP listen address")
             self.done.acquire()
             try:
                 _thread.start_new_thread(self.serve, ())
@@ -686,13 +685,13 @@ class SignalingServer:
                 if last_ok is None:
                     last_ok = session.get("activity", now)
                 if time.ticks_diff(now, last_ok) > PEER_IDLE_DROP_MS:
-                    _slog("REAP %s state=%s (僵尸会话：%d ms 没有发送成功)"
+                    _slog("REAP %s state=%s (stale: %d ms no successful send)"
                           % (session_id[:8], _state_name(session["peer"]),
                              time.ticks_diff(now, last_ok)))
                     self.drop(session_id)
 
     def reap_safe(self):
-        """主循环用：拿不到锁就直接跳过，绝不阻塞画面。"""
+        """主循环用：skip if lock unavailable，绝不阻塞画面。"""
         if not self.lock.acquire(False):
             return
         try:
@@ -709,13 +708,13 @@ class SignalingServer:
         if method == "OPTIONS":
             return "204 No Content", "text/plain", b"", None
         if method == "GET" and route == "/":
-            print("页面请求来自 %s" % (client_ip,))
+            print("PAGE from %s" % (client_ip,))
             _slog("PAGE %s" % (client_ip,))
             return "200 OK", "text/html", PAGE, None
         if method == "GET" and route in ("/near", "/mid", "/far", "/micro"):
             # 一键切换画质档：手机浏览器直接访问即可
             self.requested_profile = route[1:]
-            print("画质档切换请求: %s" % self.requested_profile)
+            print("Profile switch request: %s" % self.requested_profile)
             return ("200 OK", "text/plain",
                     ("切换到 %s 档\n" % self.requested_profile).encode(), None)
         if method == "GET" and route == "/status":
@@ -761,7 +760,7 @@ class SignalingServer:
             except Exception as error:
                 return ("500 Internal Server Error", "text/plain",
                         ("write failed: %s\n" % (error,)).encode(), None)
-            print("OTA: %s 已更新 %d 字节" % (target, len(body)))
+            print("OTA: %s updated %d bytes" % (target, len(body)))
             return ("200 OK", "text/plain",
                     ("%s %d bytes\n" % (target, len(body))).encode(), None)
         if method == "GET" and route == "/reboot":
@@ -794,7 +793,7 @@ class SignalingServer:
                         continue
                     _ok = _s.get("last_ok") or _s.get("activity", _tnow)
                     if time.ticks_diff(_tnow, _ok) > 3000:
-                        _slog("REAP %s（同 IP 旧会话，新 offer 顶掉）" % _sid[:8])
+                        _slog("REAP %s (same IP old session replaced)" % _sid[:8])
                         self.drop(_sid)
                 session_id = random_hex()
                 while session_id in self.sessions:
@@ -813,7 +812,7 @@ class SignalingServer:
             except BaseException:
                 peer.close()
                 raise
-            print("会话 %s: %s -> %s (offer %d 字节, 状态 %s)"
+            print("Session %s: %s -> %s (offer %d bytes, state %s)"
                   % (session_id[:8], local_ip, client_ip, len(offer), _state_name(peer)))
             _slog("OFFER %s local=%s client=%s %d bytes" %
                   (session_id[:8], local_ip, client_ip, len(offer)))
@@ -849,7 +848,7 @@ class SignalingServer:
         _dump_candidates(body.decode(), "answer")
         peer.set_remote_description(answer)
         st = peer.state()
-        print("会话 %s: 收到 answer %d 字节 (mDNS 候选 %d 个) -> 状态 %s"
+        print("Session %s: answer %d bytes (mDNS %d) -> state %s"
               % (session_id[:8], len(body), n_mdns, _state_name(peer)))
         _slog("ANSWER %s %d bytes mdns=%d state=%s ip=%s" %
               (session_id[:8], len(body), n_mdns, _state_name(peer), client_ip))
@@ -961,7 +960,7 @@ class SignalingServer:
                 try:
                     peer.send_video(data, timestamp)
                 except Exception:
-                    _slog("SEND ERR %s -> 踢掉" % session_id[:8])
+                    _slog("SEND ERR %s -> drop" % session_id[:8])
                     self.drop(session_id)
                     continue
                 cost = time.ticks_diff(time.ticks_ms(), t_send)
@@ -969,7 +968,7 @@ class SignalingServer:
                     # 正常：清掉卡顿计数；如果之前在隔离，说明链路恢复了，要补一个 IDR
                     if session.get("stalled_until"):
                         session["ready"] = False
-                        _slog("RECOVER %s cost=%dms -> 请求 IDR" % (session_id[:8], cost))
+                        _slog("RECOVER %s cost=%dms -> request IDR" % (session_id[:8], cost))
                     session["stalled_until"] = 0
                     session["strikes"] = 0
                     session["last_ok"] = time.ticks_ms()
@@ -978,7 +977,7 @@ class SignalingServer:
                     if session["strikes"] >= PEER_SEND_STRIKES:
                         session["stalled_until"] = time.ticks_add(
                             time.ticks_ms(), PEER_QUARANTINE_MS)
-                        _slog("ISOLATE %s cost=%dms strikes=%d（暂停给该会话发帧）"
+                        _slog("ISOLATE %s cost=%dms strikes=%d (pause frames)"
                               % (session_id[:8], cost, session["strikes"]))
                 sent = True
             return sent
@@ -1014,7 +1013,7 @@ def _dump_candidates(sdp, tag):
                 proto = f[2] if len(f) > 2 else "?"
                 if "%s/%s" % (ip, proto) not in ips:
                     ips.append("%s/%s" % (ip, proto))
-    print("%s 候选(%d): %s" % (tag, len(ips), ",".join(ips[:8]) if ips else "无"))
+    print("%s candidates(%d): %s" % (tag, len(ips), ",".join(ips[:8]) if ips else "none"))
 
 
 def _self_check(ip, port):
@@ -1026,9 +1025,9 @@ def _self_check(ip, port):
         s.send(b"GET / HTTP/1.0\r\nHost: k230\r\n\r\n")
         head = s.recv(64)
         s.close()
-        print("自检: http://%s:%d/ -> %r" % (ip, port, head[:24]))
+        print("Selfcheck: http://%s:%d/ -> %r" % (ip, port, head[:24]))
     except Exception as e:
-        print("自检失败: %s %s（说明服务没在 %s:%d 上监听）" % (type(e).__name__, e, ip, port))
+        print("Selfcheck failed: %s %s (no listener on %s:%d)" % (type(e).__name__, e, ip, port))
 
 
 def _pick_ssid(w, want):
@@ -1056,7 +1055,7 @@ def _pick_ssid(w, want):
         elif loose is not None:
             target = loose
     except Exception as e:
-        print("网络: 扫描失败 %s" % (e,))
+        print("Net: scan failed %s" % (e,))
     return target
 
 
@@ -1064,20 +1063,20 @@ def _wifi_watchdog(state):
     """后台盯着 STA 连接，掉了就重连。
 
     注意：网卡对象必须只创建一次。每轮循环都调用 network.WLAN(...) 会重新初始化
-    网卡对象，导致无线驱动周期性停顿——实测表现为每 4~5 秒出现一次 600ms 的 RTT
+    网卡对象，导致wireless driver周期性停顿——实测表现为每 4~5 秒出现一次 600ms 的 RTT
     尖峰，画面跟着卡顿花屏。这里改成循环外创建、循环内只读状态。
     """
     w = None
     try:
         w = network.WLAN(network.STA_IF, _wlan_device())
     except Exception as e:
-        print("网络: 看门狗获取网卡失败 %s" % (e,))
+        print("Net: watchdog WLAN handle failed %s" % (e,))
         return
 
     while not state["stop"]:
         try:
             if CFG["mode"] in ("sta", "auto") and not w.isconnected():
-                print("网络: 检测到掉线，开始重连…")
+                print("Net: link down, reconnecting...")
                 target = _pick_ssid(w, CFG["ssid"])
                 try:
                     w.disconnect()
@@ -1087,17 +1086,17 @@ def _wifi_watchdog(state):
                 try:
                     w.connect(target, CFG["password"])
                 except Exception as e:
-                    print("网络: connect 异常 %s" % (e,))
+                    print("Net: connect error %s" % (e,))
                 for _ in range(40):
                     if w.isconnected():
                         break
                     time.sleep_ms(500)
                 if w.isconnected():
-                    print("网络: 重连成功 ip=%s" % (w.ifconfig()[0],))
+                    print("Net: reconnected ip=%s" % (w.ifconfig()[0],))
                 else:
-                    print("网络: 重连失败，5 秒后再试")
+                    print("Net: reconnect failed, retry in 5s")
         except Exception as e:
-            print("网络: watchdog 异常 %s" % (e,))
+            print("Net: watchdog error %s" % (e,))
         time.sleep(5)
 
 
@@ -1146,16 +1145,16 @@ def run():
         encoder.Start()
         sensor.run()
         server.start()
-        print("编码: %s %dx%d %d kbit/s" % (VIDEO_CODEC, width, HEIGHT, BIT_RATE))
+        print("Enc: %s %dx%d %d kbit/s" % (VIDEO_CODEC, width, HEIGHT, BIT_RATE))
         _self_check(ip, HTTP_PORT)
 
         # 后台看门狗：热点重启/信号抖动时自动重连
         wd_state = {"stop": False}
         try:
             _thread.start_new_thread(_wifi_watchdog, (wd_state,))
-            print("网络: 看门狗已启动")
+            print("Net: watchdog started")
         except Exception as e:
-            print("网络: 看门狗启动失败 %s" % (e,))
+            print("Net: watchdog start failed %s" % (e,))
 
         stream = StreamData()
         parameter_sets = None
@@ -1165,7 +1164,7 @@ def run():
                 raise RuntimeError("signaling stopped")
             if server.reboot_at is not None and \
                     time.ticks_diff(time.ticks_ms(), server.reboot_at) >= 0:
-                print("OTA: 收到 /reboot，复位板子")
+                print("OTA: /reboot received, resetting")
                 import machine
                 machine.reset()
             if server.need_keyframe():
@@ -1194,7 +1193,7 @@ def run():
             now = time.ticks_ms()
             if time.ticks_diff(now, t_stat) >= STATS_EVERY_MS:
                 dt = time.ticks_diff(now, t_stat) / 1000.0
-                print("统计 fps=%.1f 发送=%.0f kbit/s 会话=%d 状态=%s" %
+                print("STAT fps=%.1f tx=%.0f kbit/s sess=%d state=%s" %
                       (frames / dt, sent_bytes * 8 / dt / 1000.0,
                        server.connected_count(), server.session_states()))
                 server.stats = {"fps": frames / dt,
@@ -1206,7 +1205,7 @@ def run():
     except KeyboardInterrupt:
         pass
     finally:
-        print("正在关闭…")
+        print("Shutting down...")
         if server is not None:
             server.close()
         if sensor is not None:
@@ -1216,7 +1215,7 @@ def run():
         if encoder is not None and encoder.chn >= 0:
             encoder.Stop()
             encoder.Destroy()
-        print("已停止")
+        print("Stopped")
 
 
 if __name__ == "__main__":

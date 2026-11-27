@@ -20,15 +20,15 @@
 #include "main.h"
 #include "dma.h"
 #include "usart.h"
-#include "usb_device.h"
+#include "usb_host.h"
 #include "gpio.h"
 
 /* Private includes ----------------------------------------------------------*/
 /* USER CODE BEGIN Includes */
-#include <stdio.h>
 #include "bsp_usart2.h"
 #include "bsp_usb_cdc.h"
 #include "app_motor.h"
+#include "app_target.h"
 /* USER CODE END Includes */
 
 /* Private typedef -----------------------------------------------------------*/
@@ -54,26 +54,15 @@
 
 /* Private function prototypes -----------------------------------------------*/
 void SystemClock_Config(void);
+void MX_USB_HOST_Process(void);
+
 /* USER CODE BEGIN PFP */
 
 /* USER CODE END PFP */
 
 /* Private user code ---------------------------------------------------------*/
 /* USER CODE BEGIN 0 */
-/* printf 重定向到 USB CDC 虚拟串口（向上传位机）。
- * USART2 仅用于和电机通信，二者完全独立。
- * 字符先写入 BSP 发送队列，主循环里由 BSP_USB_CDC_TxTask() 真正发出。 */
-int fputc(int ch, FILE *f)
-{
-  uint8_t c = (uint8_t)ch;
-
-  if (c == '\n')
-  {
-    BSP_USB_CDC_PutChar('\r');
-  }
-  BSP_USB_CDC_PutChar(c);
-  return ch;
-}
+/* 注：USB 已改为 Host 模式，STM32 不再有虚拟串口，printf 调试输出已移除。 */
 /* USER CODE END 0 */
 
 /**
@@ -107,14 +96,15 @@ int main(void)
   MX_GPIO_Init();
   MX_DMA_Init();
   MX_USART2_UART_Init();
-  MX_USB_DEVICE_Init();
+  MX_USB_HOST_Init();
   /* USER CODE BEGIN 2 */
   /* ============ BSP 层初始化 ============ */
-  BSP_USB_CDC_Init();   /* USB 虚拟串口：向上位机上传数据 */
+  BSP_USB_CDC_Init();   /* USB Host CDC：从 K230 接收靶心坐标 */
   BSP_USART2_RingInit();/* USART2：仅用于和电机通信 */
 
   /* ============ Application 层初始化 ============ */
   APP_Motor_Init();
+  APP_Target_Init();
   /* USER CODE END 2 */
 
   /* Infinite loop */
@@ -122,11 +112,13 @@ int main(void)
   while (1)
   {
     /* USER CODE END WHILE */
+    MX_USB_HOST_Process();
 
     /* USER CODE BEGIN 3 */
-    /* ============ 主循环任务 ============ */
-    BSP_USB_CDC_TxTask();   /* USB 上传队列发送（每轮都要调用） */
-    APP_Motor_Task();       /* 电机读取与上传业务 */
+    /* ---------- main loop tasks ---------- */
+    BSP_USB_CDC_Task();     /* USB Host CDC receive (call every loop) */
+    APP_Target_Task();      /* K230 target coords parse + LED */
+    APP_Motor_Task();       /* motor polling */
   /* USER CODE END 3 */
   }
 }

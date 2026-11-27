@@ -2,7 +2,7 @@
 /**
   ******************************************************************************
   * @file    protocol_emmV5.c
-  * @brief   Protocol 层 - Emm_V5 实时位置读取协议实现
+  * @brief   Protocol - Emm_V5 real-time position read
   ******************************************************************************
   */
 /* USER CODE END Header */
@@ -11,11 +11,11 @@
 #include "protocol_emmV5.h"
 
 /* Private defines -----------------------------------------------------------*/
-#define EMMV5_FUNC_READ_POS     0x36U   /* 读取电机实时位置功能码 */
-#define EMMV5_CHECK_BYTE        0x6BU   /* 协议固定校验字节 */
-#define EMMV5_POS_FRAME_LEN     8U      /* 应答帧长度 */
+#define EMMV5_FUNC_READ_POS     0x36U   /* read real-time position function code */
+#define EMMV5_CHECK_BYTE        0x6BU   /* fixed protocol check byte */
+#define EMMV5_POS_FRAME_LEN     8U      /* reply frame length */
 
-/* 帧解析状态（跨轮询保持，允许一帧分多次到达） */
+/* parser state (kept across polls; a frame may arrive in pieces) */
 static uint8_t s_frame[EMMV5_POS_FRAME_LEN];
 static uint8_t s_frame_idx = 0U;
 
@@ -33,19 +33,19 @@ HAL_StatusTypeDef Protocol_EmmV5_RequestPosition(UartRxRing_t *ring, uint8_t add
     return HAL_ERROR;
   }
 
-  /* 读取系统参数（S_CPOS）： addr + 0x36 + 0x6B */
+  /* read system param (S_CPOS): addr + 0x36 + 0x6B */
   cmd[0] = addr;
   cmd[1] = EMMV5_FUNC_READ_POS;
   cmd[2] = EMMV5_CHECK_BYTE;
 
-  /* 清掉旧应答和解析状态，避免解析到旧帧 */
+  /* drop stale reply bytes/state so we never parse an old frame */
   UartRxRing_Flush(ring);
   EmmV5_ParserReset();
 
   return HAL_UART_Transmit(ring->huart, cmd, 3, 100U);
 }
 
-/** 内部：逐字节解析位置应答帧（滑动窗口匹配帧头） */
+/** Internal: byte-wise parse of the position reply (sliding header match). */
 static uint8_t EmmV5_ParsePosFrame(UartRxRing_t *ring, uint8_t addr,
                                     EmmV5_Pos_t *out)
 {
@@ -55,14 +55,14 @@ static uint8_t EmmV5_ParsePosFrame(UartRxRing_t *ring, uint8_t addr,
   {
     if (s_frame_idx == 0U && ch != addr)
     {
-      continue;   /* 不是帧头，跳过 */
+      continue;   /* not a frame header, skip */
     }
 
     s_frame[s_frame_idx++] = ch;
 
     if (s_frame_idx == 2U && s_frame[1] != EMMV5_FUNC_READ_POS)
     {
-      s_frame_idx = 0U;   /* 功能码不符，重新找帧头 */
+      s_frame_idx = 0U;   /* wrong function code, resync */
       continue;
     }
 
@@ -108,8 +108,23 @@ uint8_t Protocol_EmmV5_WaitPosition(UartRxRing_t *ring, uint8_t addr,
   {
     if (EmmV5_ParsePosFrame(ring, addr, out))
     {
-      return 1U;   /* 收到有效应答：STM32 <-> 电机通信正常 */
+      return 1U;   /* valid reply: STM32 <-> motor link OK */
     }
   }
-  return 0U;       /* 超时：通信异常 */
+  return 0U;       /* timeout: link problem */
+}
+
+/*
+ * Non-blocking variant: consumes only bytes already buffered, returns at once.
+ * Safe to call from the main loop: no busy-wait on the motor's reply window.
+ * Otherwise the USB Host stack is starved and K230's IN endpoint backs up (dropped frames).
+ */
+uint8_t Protocol_EmmV5_PollPosition(UartRxRing_t *ring, uint8_t addr,
+                                     EmmV5_Pos_t *out)
+{
+  if (ring == NULL || out == NULL)
+  {
+    return 0U;
+  }
+  return EmmV5_ParsePosFrame(ring, addr, out);
 }

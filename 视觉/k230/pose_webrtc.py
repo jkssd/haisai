@@ -1,5 +1,5 @@
 # -*- coding: utf-8 -*-
-"""K230 脱机三合一：YOLO 靶心识别 + TFT 本地显示 + WebRTC 无线图传。
+"""K230 脱机三合一：YOLO 靶心识别 + TFT 本地显示 + WebRTC WebRTC stream。
 
 关键点（踩过的坑）：
   * `Display.init(..., to_ide=True)` 会和 VENC 抢资源，导致 snapshot 阻塞 ——
@@ -76,7 +76,7 @@ GOP = int(CFG.get("gop") or 30)
 # 0 = 不限制（保持老行为）。
 BIT_RATE_MAX = int(CFG.get("bit_rate_max") or 0)
 
-# TFT 屏幕刷新间隔（ms）。这里是「显示」节流，和推理、编码都无关。
+# TFT 屏幕刷新间隔（ms）。这里是「显示」节流，和推理、编码都none关。
 # 老代码写死 80ms（= 12.5fps），所以串口打印 fps=22 而屏幕只有 12.5fps，
 # 看着就是一卡一卡——这就是「帧率和实际不符」的来源。
 # 板上实测：本脚本里 Display.show_image 要 ~26ms（和 VENC/CSC 抢显示缓冲，
@@ -98,6 +98,21 @@ RSSI_LOW = int(CFG.get("rssi_low") or -70)     # 平滑后低于此值 -> 降码
 RSSI_HIGH = int(CFG.get("rssi_high") or -58)   # 平滑后高于此值 -> 升回
 RSSI_LOW_N = int(CFG.get("rssi_low_n") or 2)
 RSSI_HIGH_N = int(CFG.get("rssi_high_n") or 6)
+
+
+# USB-CDC 只输出坐标帧：所有诊断日志（含 STAT/AI 统计）永久关闭。
+QUIET = True
+_LOG_CACHE = {}
+
+
+def log(*args):
+    """统一日志出口：QUIET 模式下不向串口打印任何内容。"""
+    if QUIET:
+        return
+    try:
+        print(*args)
+    except Exception:
+        pass
 
 
 def iou(a, b):
@@ -123,6 +138,109 @@ def line_intersect(p1, p2, p3, p4):
     px = (a * (x3 - x4) - (x1 - x2) * b) / den
     py = (a * (y3 - y4) - (y1 - y2) * b) / den
     return (px, py)
+
+
+# --- 靶心坐标 -> STM32 (USB-CDC) -------------------------------------------
+# 自定义通讯协议：一帧包含大/中/小三个圆，固定顺序三段；未识别到的段留空。
+#
+#   $P,<sz>,<x>,<y>,<src>|<sz>,<x>,<y>,<src>|<sz>,<x>,<y>,<src>*<CS>\n
+#
+#   sz   : 0=大圆, 1=中圆, 2=小圆（同图比例聚类 cluster_groups 判定）
+#   x/y  : 靶心像素坐标；未识别到的段为空
+#   src  : B=框+圆融合  F=仅框  C=仅圆；未识别到的段为 N
+#   CS   : '$' 之后到 '*' 前所有字符的逐字节异或，2 位大写十六进制
+#   例   : $P,0,320,240,B|1,,,N|2,150,120,B*4E
+#
+# 没有任何圆时不发送任何数据；STM32 侧 500ms 无帧 => LED1 灭。
+TARGET_TX_ENABLE = bool(CFG.get("target_tx_enable", True))
+TARGET_TX_HZ = int(CFG.get("target_tx_hz") or 5)
+TARGET_TX_GAP_MS = max(1, 1000 // max(1, TARGET_TX_HZ))
+_SRC_BY_CHAR = {"B": "B", "F": "F", "C": "C"}
+
+
+def build_target_line(targets, width, height):
+    """把当前 targets 打包成"大中小"三段帧；无目标返回 None（不发送）。"""
+    if not targets:
+        return None
+
+    # 按 r/(框半边长) 同图聚类定档；比例最大的簇=大圆(size 0)，最小=小圆(size 2)
+    slots = [None, None, None]
+    grouped = [t for t in targets if "rel" in t]
+    if grouped:
+        grps = cluster_groups([t["rel"] for t in grouped])
+        # 把聚类档位按"本帧出现的档数"映射到 0=大 1=中 2=小：
+        # 只有 1 个圆 -> 无法区分大小，默认放中(size 1)；
+        # 2 个圆 -> 比例大的当大(size 0)、小的当中(size 1)；
+        # 3 个圆 -> 大/中/小各占一个。
+        ngrp = max(grps) + 1
+        for t, gi in zip(grouped, grps):
+            if ngrp == 1:
+                size_code = 1
+            elif ngrp == 2:
+                size_code = 1 - gi          # 大比例->0(大), 小->1(中)
+            else:
+                size_code = 2 - gi          # 大->0, 中->1, 小->2
+            if 0 <= size_code <= 2:
+                slots[size_code] = t
+    # 无 rel 的目标（仅框/仅圆）依次填剩余空位
+    for t in targets:
+        if "rel" in t:
+            continue
+        for i in range(3):
+            if slots[i] is None:
+                slots[i] = t
+                break
+
+    segs = []
+    for size_code in (0, 1, 2):
+        t = slots[size_code]
+        if t is None:
+            segs.append("%d,,,N" % size_code)
+        else:
+            bx0, by0 = t["bull"]
+            src = _SRC_BY_CHAR.get(t.get("src", "F"), "F")
+            bx = int(max(0, min(width - 1, bx0)))
+            by = int(max(0, min(height - 1, by0)))
+            segs.append("%d,%d,%d,%s" % (size_code, bx, by, src))
+
+    body = "P," + "|".join(segs)
+    chk = 0
+    for c in body:
+        chk ^= ord(c)
+    return "$%s*%02X" % (body, chk)
+
+
+# --- telemetry sender (single-threaded, self-healing) ----------------------
+# K230 stdout is the SAME USB-CDC link used for telemetry. If the STM32 host
+# stops draining the CDC IN endpoint, print() blocks. Because sending happens
+# inside the video loop, a blocked print freezes the TFT.
+#
+# A background thread was tried before and made things worse: concurrent
+# print() while VENC/Display runs corrupts the media pipeline on CanMV
+# (花屏/闪屏). So we stay single-threaded and instead detect the stall:
+# one slow print is tolerated, then telemetry is disabled for good.
+_TX_STALL_MS = 100        # a single frame must never take longer than this
+_tx_off = False
+
+
+def send_target_line(line):
+    """Send one ASCII frame; auto-disables telemetry if the host stalls."""
+    global _tx_off
+    if line is None or _tx_off:
+        return False
+
+    t0 = time.ticks_ms()
+    try:
+        print(line)
+    except Exception:
+        _tx_off = True
+        return False
+    dt = time.ticks_diff(time.ticks_ms(), t0)
+    if dt > _TX_STALL_MS:
+        # Host is not draining -> stop forever so the screen stays healthy.
+        _tx_off = True
+        return False
+    return True
 
 
 def cluster_groups(ratios):
@@ -223,18 +341,18 @@ def run():
         _w = network.WLAN(network.STA_IF, ws._wlan_device())
         if _w.isconnected():
             link = _w
-            print("RSSI: 已启用自适应码率（rssi=%s）" % (_w.status("rssi"),))
+            log("RSSI: adaptive rate on (rssi=%s)" % (_w.status("rssi"),))
         else:
-            print("RSSI: 非 STA 连接，自适应码率关闭（AP 模式读不到客户端信号）")
+            log("RSSI: not STA, adaptive off")
     except Exception as e:
-        print("RSSI: 获取网卡句柄失败 %s" % (e,))
+        log("RSSI: WLAN handle failed %s" % (e,))
 
     # 显示：to_ide 必须是 False，否则和 VENC 抢资源
     try:
         Display.init(Display.ST7701, width=640, height=480, to_ide=False)
-        print("显示: ST7701 (to_ide=False)")
+        log("Display: ST7701 (to_ide=False)")
     except Exception as e:
-        print("显示 ST7701 失败: %s，退回 VIRT" % e)
+        log("Display: ST7701 failed %s, fall back to VIRT" % e)
         Display.init(Display.VIRT, width=640, height=480, to_ide=False)
 
     # 摄像头帧率必须显式要 60：`Sensor()` 的默认帧率只有 30（甚至更低），
@@ -342,15 +460,15 @@ def run():
         kpu = nn.kpu()
         kpu.load_kmodel(KMODEL)
         detect_on = True
-        print("模型: %s" % KMODEL)
+        log("Model: %s" % KMODEL)
     except Exception as e:
-        print("模型不可用（%s），先只跑画面+推流" % e)
+        log("Model unavailable (%s), video only" % e)
 
     server = ws.SignalingServer(webrtc.CODEC_H264)
     sen.run()
     server.start()
-    print("图传地址: http://%s:%d/" % (ip, ws.HTTP_PORT))
-    print("编码: h264 %dx%d %d kbit/s, 检测: %dx%d(识别 %dHz), 模型: %s" %
+    log("Stream: http://%s:%d/" % (ip, ws.HTTP_PORT))
+    log("Enc: h264 %dx%d %d kbit/s, detect %dx%d(%dHz), model %s" %
           (W, H, BIT_RATE, W, H, AI_HZ, KMODEL))
     ws._self_check(ip, ws.HTTP_PORT)
 
@@ -358,9 +476,9 @@ def run():
     try:
         import _thread
         _thread.start_new_thread(ws._wifi_watchdog, (wd_state,))
-        print("网络: 看门狗已启动")
+        log("Net: watchdog started")
     except Exception as e:
-        print("网络: 看门狗启动失败 %s" % (e,))
+        log("Net: watchdog start failed %s" % (e,))
 
     # 主循环心跳（不要叫 alive：检测代码里 alive 是跟踪列表）
     hb = {"t": time.ticks_ms(), "fps": 30.0, "low": 0}
@@ -371,16 +489,16 @@ def run():
         try:
             from machine import WDT
             wdt = WDT(1, timeout=30)
-            print("看门狗: 硬件 WDT 已启用（30 秒）")
+            log("Watchdog: HW WDT on (30s)")
         except Exception as e:
-            print("看门狗: WDT 不可用 %s" % (e,))
+            log("Watchdog: WDT unavailable %s" % (e,))
 
     def _supervisor():
         import machine
         while not wd_state["stop"]:
             time.sleep(3)
             if time.ticks_diff(time.ticks_ms(), hb["t"]) > 15000:
-                print("监管: 主循环卡住超过 15 秒，复位板子")
+                log("Supervisor: main loop stuck >15s, reset")
                 try:
                     machine.reset()
                 except Exception:
@@ -392,7 +510,7 @@ def run():
             else:
                 hb["low"] = 0
             if hb["low"] >= 5:
-                print("监管: 帧率持续低于 8fps，复位板子")
+                log("Supervisor: fps <8 sustained, reset")
                 try:
                     machine.reset()
                 except Exception:
@@ -402,9 +520,9 @@ def run():
     try:
         import _thread as _th
         _th.start_new_thread(_supervisor, ())
-        print("监管: 主循环看门狗已启动（15 秒）")
+        log("Supervisor: loop watchdog on (15s)")
     except Exception as e:
-        print("监管: 启动失败 %s" % (e,))
+        log("Supervisor: start failed %s" % (e,))
 
     sx = W / IN
     sy = H / IN
@@ -434,6 +552,7 @@ def run():
     targets = []
     ratios = []
     circles = []
+    next_target_tx_ms = 0          # 靶心帧发送节拍
 
     try:
         while True:
@@ -456,7 +575,7 @@ def run():
                 server.reap_safe()
             if server.reboot_at is not None and \
                     time.ticks_diff(time.ticks_ms(), server.reboot_at) >= 0:
-                print("OTA: 收到 /reboot，复位板子")
+                log("OTA: /reboot received, resetting")
                 import machine
                 machine.reset()
 
@@ -514,7 +633,7 @@ def run():
                     pass
                 if parameter_sets and server.connected_count():
                     server.send_video(parameter_sets, time.ticks_ms())
-                print("会话就绪：已请求 IDR")
+                log("Session ready: IDR requested")
 
             gate += 1
             # 按「时间节拍」跑识别：用一个累加的截止时间，而不是 now+间隔。
@@ -654,6 +773,13 @@ def run():
                 targets_ready = True
             T_AI += time.ticks_diff(time.ticks_ms(), _t1)
 
+            # 把靶心坐标（或丢失帧）经 USB-CDC 发给上位机 -> STM32
+            if TARGET_TX_ENABLE:
+                _now_tx = time.ticks_ms()
+                if time.ticks_diff(_now_tx, next_target_tx_ms) >= 0:
+                    next_target_tx_ms = time.ticks_add(_now_tx, TARGET_TX_GAP_MS)
+                    send_target_line(build_target_line(targets, W, H))
+
             _t2 = time.ticks_ms()
             for t in targets:
                 bx0, by0 = t["bull"]
@@ -690,7 +816,7 @@ def run():
                 yuv = csc.convert(fi, cvt=False)
             except Exception as e:
                 if frames < 3:
-                    print("csc 转换失败: %s" % e)
+                    log("CSC failed: %s" % e)
             if yuv is not None:
                 # 按目标帧率节流送帧（编码器来一帧编一帧，挡住多余帧才能控制帧率）
                 _now_f = time.ticks_ms()
@@ -702,7 +828,7 @@ def run():
                         fed = True
                     except Exception as e:
                         if frames < 3:
-                            print("SendFrame 失败: %s" % e)
+                            log("SendFrame failed: %s" % e)
                     T_FEED += time.ticks_diff(time.ticks_ms(), _tf)
 
             T_CSC += time.ticks_diff(time.ticks_ms(), _t3)
@@ -739,7 +865,7 @@ def run():
                 server.requested_profile = None
                 _p = PROFILES.get(_pf)
                 if _p is not None:
-                    print("画质档: %s (码率 %d, 帧率上限 %d, 识别 %.0fHz)" %
+                    log("Profile: %s (rate %d, fps cap %d, detect %.0fHz)" %
                           (_pf, _p["rate"], _p["fps"], _p["hz"]))
                     cur_rate = _p["rate"]
                     cur_fps_cap = _p["fps"]
@@ -772,13 +898,13 @@ def run():
                         low_streak = 0
                         high_streak = 0
                     if low_streak >= RSSI_LOW_N and cur_rate != LOW_RATE:
-                        print("自适应: rssi=%d(平滑) 偏弱，码率 %d -> %d" % (cur_rssi, cur_rate, LOW_RATE))
+                        log("Adaptive: rssi=%d(avg) weak, rate %d -> %d" % (cur_rssi, cur_rate, LOW_RATE))
                         cur_rate = LOW_RATE
                         enc = swap_encoder(enc, cur_rate, cur_fps_cap)
                         parameter_sets = None
                         low_streak = 0
                     elif high_streak >= RSSI_HIGH_N and cur_rate != BIT_RATE:
-                        print("自适应: rssi=%d(平滑) 良好，码率 %d -> %d" % (cur_rssi, cur_rate, BIT_RATE))
+                        log("Adaptive: rssi=%d(avg) good, rate %d -> %d" % (cur_rssi, cur_rate, BIT_RATE))
                         cur_rate = BIT_RATE
                         enc = swap_encoder(enc, cur_rate, cur_fps_cap)
                         parameter_sets = None
@@ -793,7 +919,7 @@ def run():
                 dt = time.ticks_diff(now, t_stat) / 1000.0
                 cur_fps = frames / dt
                 hb["fps"] = cur_fps
-                print("统计 fps=%.1f 屏幕fps=%.1f 发送=%.0f 目标=%d 会话=%d 状态=%s H=%d I=%d rssi=%s/%d"
+                log("STAT fps=%.1f scr=%.1f tx=%.0f tgt=%d sess=%d st=%s H=%d I=%d rssi=%s/%d"
                       " | snap=%d img=%d ai=%d(/%d) draw=%d csc=%d feed=%d show=%d"
                       " get=%d send=%d ms" %
                       (cur_fps, n_show / dt, sent_bytes * 8 / dt / 1000.0, n_conf_total,
@@ -808,7 +934,7 @@ def run():
                 _npy = AI_T["numpy"] / _an / 1e6
                 _nms = AI_T["nms"] / _an / 1e6
                 _hz = AI_T["n"] / dt
-                print("   AI 拆解 ai2d=%.1f kpu=%.1f to_numpy=%.1f nms=%.1f ms  频次=%.1f Hz  循环=%.1f/s"
+                log("   AI ai2d=%.1f kpu=%.1f numpy=%.1f nms=%.1f ms  hz=%.1f loop=%.1f/s"
                       % (_a2d, _kpu, _npy, _nms, _hz, n_loop / dt))
                 AI_T["ai2d"] = AI_T["kpu"] = AI_T["numpy"] = AI_T["nms"] = 0
                 AI_T["n"] = 0
@@ -840,7 +966,7 @@ def run():
     except KeyboardInterrupt:
         pass
     finally:
-        print("正在关闭…")
+        log("Shutting down...")
         wd_state["stop"] = True
         if wdt is not None:
             try:
@@ -864,7 +990,7 @@ def run():
             Display.deinit()
         except Exception:
             pass
-        print("已停止")
+        log("Stopped")
 
 
 if __name__ == "__main__":

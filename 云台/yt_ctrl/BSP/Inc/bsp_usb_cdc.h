@@ -2,11 +2,11 @@
 /**
   ******************************************************************************
   * @file    bsp_usb_cdc.h
-  * @brief   BSP 层 - USB CDC 虚拟串口驱动（向上位机上传数据）
+  * @brief   BSP - USB Host CDC driver (receives target coords from K230)
   *
-  * @details 只负责"板子 -> 上位机"方向，走 USB 虚拟串口；与 USART2（电机口）
-  *           完全独立。printf 已重定向到本模块（fputc -> BSP_USB_CDC_PutChar），
-  *           主循环调用 BSP_USB_CDC_TxTask() 把队列数据真正发出。
+  * @details STM32 is the USB host, K230 is the USB CDC device.
+  *          Call BSP_USB_CDC_Task() from the main loop to drive reception;
+  *          the protocol layer fetches bytes via BSP_USB_CDC_GetChar().
   ******************************************************************************
   */
 /* USER CODE END Header */
@@ -23,23 +23,26 @@ extern "C" {
 
 /* Exported function prototypes ----------------------------------------------*/
 
-/** 初始化发送队列（在 MX_USB_DEVICE_Init() 之后调用） */
+/** Init RX queue (call after MX_USB_HOST_Init()). */
 void BSP_USB_CDC_Init(void);
 
-/** 上传一个字节（非阻塞，写发送队列） */
-void BSP_USB_CDC_PutChar(uint8_t ch);
+/** Main loop: drive USB CDC reception (call every loop). */
+void BSP_USB_CDC_Task(void);
 
-/** 上传一段数据（非阻塞） */
-uint8_t BSP_USB_CDC_Send(const uint8_t *buf, uint16_t len);
-
-/** 主循环调用：把队列数据分包通过 USB CDC 发出 */
-void BSP_USB_CDC_TxTask(void);
-
-/** 串口助手是否已打开端口（DTR 有效） */
+/** Is K230 enumerated and ready. */
 uint8_t BSP_USB_CDC_IsConnected(void);
 
-/** 发送队列是否为空 */
-uint8_t BSP_USB_CDC_TxEmpty(void);
+/** Pop one byte from RX queue; 1=got, 0=empty. */
+uint8_t BSP_USB_CDC_GetChar(uint8_t *ch);
+
+/** Any unprocessed bytes in RX queue. */
+uint8_t BSP_USB_CDC_RxPending(void);
+
+/** Total received bytes (diagnostics). */
+uint32_t BSP_USB_CDC_RxBytes(void);
+
+/** DTR/RTS request state: 0=idle 1=busy 2=done 3=failed (diagnostics). */
+uint8_t BSP_USB_CDC_DtrState(void);
 
 #ifdef __cplusplus
 }

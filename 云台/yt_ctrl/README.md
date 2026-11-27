@@ -1,0 +1,136 @@
+# yt_ctrl — 云台主控（STM32F407VGT6 / 立创天空星豪华版）
+
+K230 通过 USB 把靶心坐标传给 STM32，STM32 通过 USART2 读取 Emm_V5 闭环步进电机实时位置。
+工程按 **硬件驱动层（BSP）/ 通信层（Protocol）/ 应用层（Application）** 三层组织，
+Keil 工程分组与目录一一对应。
+
+---
+
+## 1. 硬件连接
+
+| 方向 | STM32 侧 | 对端 | 说明 |
+|------|----------|------|------|
+| 接收坐标 | USB_OTG_FS（PA11/PA12）**Host** | K230（USB-CDC 从机） | STM32 作 USB Host，K230 只当摄像头 |
+| 读电机位置 | USART2（PA2/PA3，115200 8N1） | Emm_V5 闭环步进驱动器 | 独占，不做它用 |
+| 状态指示 | LED1 | — | 收到圆靶心坐标亮，丢失 500ms 后灭 |
+
+> USB 用的是 **Host_Only + Communication Host Class (Virtual Port Com)**，
+> 不是 Device/CDC。`USB_DEVICE/` 目录与 `stm32f4xx_hal_pcd.c` 已从工程移除。
+
+---
+
+## 2. 目录结构
+
+```
+yt_ctrl/
+├── Core/                     CubeMX 生成（时钟/GPIO/DMA/USART2/USB Host 初始化）
+├── BSP/                      硬件驱动层
+│   ├── bsp_uart_ring.c/.h   通用 UART 接收环形缓冲句柄 UartRxRing_t
+│   ├── bsp_usart2.c/.h      USART2 = 电机专用（128B DMA + 256B 环形缓冲）
+│   └── bsp_usb_cdc.c/.h     USB Host CDC 接收（512B 环形缓冲 + DTR 拉高）
+├── Protocol/                 通信层
+│   ├── protocol_emmV5.c/.h  Emm_V5 帧：读实时位置（0x36 0x6B）
+│   └── protocol_target.c/.h K230 靶心坐标帧解析（$P,...,*CS）
+├── Application/              应用层
+│   ├── app_motor.c/.h       电机位置轮询（非阻塞 tick 状态机）
+│   └── app_target.c/.h      坐标帧接收 + LED1 状态机
+├── USB_HOST/                 CubeMX 生成的 USB Host 应用与配置
+├── Middlewares/              ST USB Host Library + HAL
+└── MDK-ARM/yt_ctrl.uvprojx   Keil 工程
+```
+
+---
+
+## 3. 环形缓冲句柄
+
+`bsp_uart_ring.h` 里的 `UartRxRing_t` 把「哪个串口、DMA 缓冲、环形缓冲」打包成一个句柄，
+换外设只需再定义一个句柄，逻辑复用：
+
+```c
+typedef struct {
+  UART_HandleTypeDef *huart;
+  uint8_t  *dma_buf;  uint16_t dma_size;  uint16_t dma_last_pos;
+  uint8_t  *ring_buf; uint16_t ring_size;
+  volatile uint16_t head, tail, count;
+  uint8_t   started;
+} UartRxRing_t;
+```
+
+- 接收方式：`HAL_UARTEx_ReceiveToIdle_DMA()`（DMA 循环 + 空闲中断）
+- 增量计算：用 `__HAL_DMA_GET_COUNTER()`（NDTR）推算本次新到字节，只搬新增部分
+- 接口：`UartRxRing_Init / Start / OnRxEvent / Pop / Available / Flush`
+- 最多注册 4 个句柄，`HAL_UARTEx_RxEventCallback` 里按 `huart` 反查分发
+
+USART2 用 128B DMA + 256B 环形缓冲；USB-CDC 用 64B 包缓冲 + 512B 环形缓冲。
+
+---
+
+## 4. K230 → STM32 坐标帧协议
+
+**仅在识别到目标时才发送**，没识别到不发；STM32 靠 500ms 超时判定目标丢失。
+
+```
+$P,<sz>,<x>,<y>,<src>|<sz>,<x>,<y>,<src>|<sz>,<x>,<y>,<src>*<CS>\n
+```
+
+| 字段 | 含义 |
+|------|------|
+| `sz` | 0=大圆 1=中圆 2=小圆（同图按 `r/(边/2)` 比例聚类） |
+| `x`,`y` | 靶心像素坐标 |
+| `src` | `B`=框+圆，`F`=仅框，`C`=仅圆，`N`=未识别到 |
+| `CS` | `$` 之后到 `*` 之前所有字符逐字节异或，2 位大写十六进制 |
+
+未识别到的段写成 `<sz>,,,N`。示例：
+
+```
+$P,0,320,240,B|1,,,N|2,150,120,B*4E
+```
+
+- 全 ASCII，**不要输出中文**（串口助手里会乱码）
+- 单行上限 `TARGET_LINE_MAX = 64`
+- LED1 亮灯条件：任一段 `detected && (src=='B' || src=='C')`，即真的拿到了圆心坐标
+
+---
+
+## 5. 主循环
+
+```c
+MX_USB_HOST_Process();   /* USB Host 状态机，必须每圈调用 */
+BSP_USB_CDC_Task();      /* 收 USB-CDC 字节进环形缓冲 */
+APP_Target_Task();       /* 解析坐标帧 + 更新 LED1 + 超时灭灯 */
+APP_Motor_Task();        /* 非阻塞 tick：每 200ms 发一次读位置请求 */
+```
+
+**应用层必须非阻塞**：USB Host 在主循环里跑，任何 `HAL_Delay` 都会让 K230 的 IN 端点堵住、
+导致图传掉帧。`APP_Motor_Task()` 因此改成 tick 状态机（发请求 → 等回复 → 收字节），
+只有 `APP_Motor_Init()` 里有一次性 `HAL_Delay(500)` 等驱动器上电。
+
+---
+
+## 6. 编译与下载
+
+- Keil MDK-ARM（ARMCC V5.06 update 5），打开 `MDK-ARM/yt_ctrl.uvprojx` 直接 Build
+- 命令行：`UV4.exe -b MDK-ARM\yt_ctrl.uvprojx -j0 -o build.log`
+- 下载可用 ST-Link（SWD）：`-c port=SWD mode=HOTPLUG` 可避免复位打断 USB 枚举
+- 当前资源占用：Code≈18.4KB，RO-data≈460B，RW-data≈112B，ZI-data≈4.8KB
+
+> 改动 `.uvprojx` 或让 CubeMX 重新 Generate Code 之前**先关掉 Keil**，否则 Keil 会用内存里的旧状态覆盖工程文件。
+
+---
+
+## 7. PC 端联调工具
+
+`tools/` 下（需要 `pip install pyserial`）：
+
+| 脚本 | 用途 |
+|------|------|
+| `pc_target_sender.py` | PC 冒充 K230 往 STM32 发坐标帧，测 LED 亮灭 |
+| `k230_to_stm32_bridge.py` | 把 K230 的 COM 口数据过滤后转发给 STM32 的 COM 口 |
+| `test_target_frame.py` | 帧生成/解析的纯主机侧自测（含反例） |
+
+```bash
+python tools/pc_target_sender.py --list
+python tools/pc_target_sender.py COM19               # auto：3s 发 / 1s 静默
+python tools/pc_target_sender.py COM19 --mode hit    # 一直发，LED 常亮
+python tools/test_target_frame.py
+```
