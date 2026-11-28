@@ -248,8 +248,13 @@ def build_target_line(targets, width, height):
 # then never receives coordinates again even though the link is healthy. Now a
 # stall only backs off for a while: after _TX_COOLDOWN_MS we probe again with
 # one frame, and resume normally as soon as a send is fast.
+#
+# 【不变式】冷却期间心跳同样被压住，所以必须保证
+#     _TX_COOLDOWN_MS + HEARTBEAT_GAP_MS  <  STM32 的 TARGET_HEARTBEAT_TIMEOUT_MS
+# 否则一次打印卡顿就会让 STM32 误判 K230 断联（灭灯、丢弃坐标）。
+# 当前 700 + 500 = 1200ms < 1500ms。改这几个数时务必一起核算。
 _TX_STALL_MS = 100        # a single frame must never take longer than this
-_TX_COOLDOWN_MS = 2000    # after a stall, wait this long before probing again
+_TX_COOLDOWN_MS = 700     # after a stall, wait this long before probing again
 _tx_off_until = 0         # ticks until which sending is suspended (0 = active)
 
 
