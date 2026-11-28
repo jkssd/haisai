@@ -62,9 +62,12 @@ extern ApplicationTypeDef  Appli_state;
  * unlucky run of attempts (peer still rebooting) leaves the board deaf forever,
  * which is exactly the failure being fixed. Instead each retry waits longer, up
  * to a cap, so a persistently absent peer costs almost nothing while a peer that
- * comes back is always picked up eventually. */
-#define BSP_CDC_RECOVER_MS      10000U
-#define BSP_CDC_REENUM_GAP_MS   10000U
+ * comes back is always picked up eventually.
+ *
+ * These only apply to a link that has ALREADY worked once (see SuperviseLink),
+ * so they cannot disturb the first enumeration. */
+#define BSP_CDC_RECOVER_MS      3000U
+#define BSP_CDC_REENUM_GAP_MS   4000U
 #define BSP_CDC_REENUM_GAP_MAX  60000U
 
 /* How often to re-assert DTR/RTS. Cheap (control transfer, no data), and it is
@@ -168,6 +171,45 @@ static void ResetControlPath(void)
   hUsbHostFS.RequestState = CMD_SEND;
   hUsbHostFS.Control.state = CTRL_IDLE;
   hUsbHostFS.Control.errorcount = 0U;
+}
+
+/**
+  * @brief  Rebuild the whole USB host stack -- the software equivalent of the
+  *         MCU reset that is known to fix this failure.
+  *
+  * @details USBH_Stop()/USBH_Start() alone are NOT enough: they keep the HCD
+  *          initialised. A board reset re-runs `MX_USB_HOST_Init()`, i.e.
+  *          `USBH_Init()` + `USBH_LL_Init()` (which calls `HAL_HCD_Init`, a full
+  *          re-init of the OTG core) + class registration + `USBH_Start()`.
+  *          `USBH_Init()` also clears exactly the fields that get stuck:
+  *          pActiveClass, ClassNumber, gState, RequestState, Control.state,
+  *          PortEnabled, is_connected/is_disconnected/is_ReEnumerated.
+  *
+  *          Measured rationale: after the K230 reset itself, the stack parked in
+  *          HOST_DEV_WAIT_FOR_ATTACHMENT with RequestState == CMD_WAIT and
+  *          Control.state == CTRL_SETUP. Nothing pumps control requests in that
+  *          state, so it cannot recover on its own. `USBH_ReEnumerate` was a
+  *          no-op there and `USBH_Stop`+`USBH_Start` did not clear it either.
+  *          Only a full re-init does.
+  */
+static void RestartHostStack(void)
+{
+  (void)USBH_Stop(&hUsbHostFS);
+  (void)USBH_LL_DeInit(&hUsbHostFS);   /* HAL_HCD_DeInit */
+  MX_USB_HOST_Init();                  /* USBH_Init + RegisterClass + Start */
+
+  /* Everything about the previous link is void now. */
+  BSP_USB_CDC_Flush();
+  s_rx_armed = 0U;
+  s_dtr_sent = 0U;
+  s_dtr_state = 0U;
+  s_dtr_fails = 0U;
+
+  s_was_ready = 0U;
+  s_lost = 0U;
+  s_reenum_done = 0U;
+  s_recover_tries = 0U;
+  s_link_gen++;
 }
 
 /**
@@ -382,6 +424,24 @@ static void SuperviseLink(void)
     s_rx_armed = 0U;
     s_dtr_sent = 0U;
     s_dtr_state = 0U;
+
+    /* Retire any control request we had armed, exactly once.
+     *
+     * This MUST be edge-triggered. Doing it every loop instead turns into a
+     * livelock: MX_USB_HOST_Process() arms a request (RequestState = CMD_WAIT),
+     * then this task clears it, then the next loop the stack arms it again --
+     * enumeration can never complete. Measured on hardware: that is exactly what
+     * stalled dev.address at 0 with gState parked in WAIT_FOR_ATTACHMENT after
+     * the K230 reset itself, while heartbeats had already resumed briefly.
+     *
+     * A request left armed across the disconnect is still worth cleaning up
+     * here, because its pipe is gone; but only once, so the stack is free to
+     * drive its own enumeration requests afterwards. */
+    if ((hUsbHostFS.RequestState != CMD_SEND) ||
+        (hUsbHostFS.Control.state != CTRL_IDLE))
+    {
+      ResetControlPath();
+    }
   }
 
   /* Only supervise a link that has already worked at least once.
@@ -434,13 +494,14 @@ static void SuperviseLink(void)
     return;
   }
 
-  /* Restarts are only safe once the port itself is enabled, i.e. the device is
-   * known to complete a port reset. If it is not, tearing the HCD down just
-   * restarts the enumeration attempt and prevents the peer from ever finishing
-   * (measured on hardware: this alone kept the board from enumerating at all).
-   * In that state the only correct action is to leave the stack alone -- a real
-   * detach/re-attach is reported by the HCD and handled by the stack itself. */
-  if (hUsbHostFS.device.PortEnabled == 0U)
+  /* A light restart (`USBH_ReEnumerate`) is only safe once the port itself is
+   * enabled, i.e. the device is known to complete a port reset. With the port
+   * down it is a no-op, and tearing the HCD down early can stop a slow-booting
+   * peer from ever finishing. So the first attempt is skipped in that case --
+   * but the heavy rebuild below is allowed through, because it is the only thing
+   * that clears a genuinely wedged stack and it only runs for a link that has
+   * already worked once. */
+  if ((hUsbHostFS.device.PortEnabled == 0U) && (s_recover_tries == 0U))
   {
     return;
   }
@@ -454,9 +515,36 @@ static void SuperviseLink(void)
     s_recover_tries++;
   }
 
-  /* Port is alive but the device behind it is stale (e.g. the K230 reset its USB
-   * peripheral without the host seeing a disconnect): rebuild the device. */
-  (void)USBH_ReEnumerate(&hUsbHostFS);
+  /*
+   * Escalating recovery. Both steps are needed:
+   *
+   *  - USBH_ReEnumerate() rebuilds the *device* while keeping the HCD up. It is
+   *    also the only step available while a port is enabled, and it is enough
+   *    for the ordinary "peer went away for a moment" case.
+   *
+   *  - USBH_Stop() + USBH_Start() rebuilds the *whole host stack*: it runs
+   *    DeInitStateMachine() (clears pipes, RequestState, Control.state and puts
+   *    gState back to HOST_IDLE), stops the HCD, then restarts it and re-drives
+   *    VBUS. That is precisely what a board reset does to the USB peripheral --
+   *    and a board reset is the only thing the user reports as reliably fixing
+   *    this failure. So after the first couple of cheap attempts, do the heavy
+   *    one instead of retrying something that has already proven insufficient.
+   *
+   *    Measured failure this addresses: after the K230 reset itself,
+   *    gState parked in HOST_DEV_WAIT_FOR_ATTACHMENT with
+   *    RequestState == CMD_WAIT and Control.state == CTRL_SETUP (a request armed
+   *    but never submitted). Nothing pumps USBH_CtlReq() in that state, so the
+   *    link cannot come back on its own; only a stack rebuild clears it.
+   */
+  if (s_recover_tries <= 1U)
+  {
+    (void)USBH_ReEnumerate(&hUsbHostFS);
+  }
+  else
+  {
+    /* Heavy hammer: rebuild the host stack from scratch (see RestartHostStack). */
+    RestartHostStack();
+  }
 }
 
 /* Exported functions --------------------------------------------------------*/
@@ -529,26 +617,32 @@ void BSP_USB_CDC_Task(void)
     s_dtr_sent = 0U;
     s_dtr_state = 0U;
 
-    /* The peer vanished. Any control request we had armed refers to a dead
-     * pipe; retire it so the stack's own enumeration requests are not misrouted
-     * into the "advance pending request" branch.
+    /* Retire an ORPHANED control request.
      *
-     * ONLY while nothing is in flight. Every state from DEV_ATTACHED through
-     * CLASS_REQUEST legitimately owns the control pipe (and keeps
-     * RequestState == CMD_WAIT between calls); clearing it there re-arms the
-     * request from scratch on every loop, so it never completes and enumeration
-     * parks forever -- which is worse than the problem being fixed. */
-    if ((hUsbHostFS.gState == HOST_IDLE) ||
-        (hUsbHostFS.gState == HOST_DEV_WAIT_FOR_ATTACHMENT) ||
-        (hUsbHostFS.gState == HOST_DEV_DISCONNECTED) ||
-        (hUsbHostFS.gState == HOST_SUSPENDED) ||
-        (hUsbHostFS.gState == HOST_ABORT_STATE))
+     * Only the enumeration states pump USBH_CtlReq(); HOST_IDLE and
+     * HOST_DEV_WAIT_FOR_ATTACHMENT never do. So a request that is left armed
+     * while the state machine sits in WAIT_ATTACH is never advanced again and
+     * the link stays dead forever.
+     *
+     * Measured on hardware right after the K230 reset itself:
+     *     gState = WAIT_ATTACH, RequestState = CMD_WAIT, Control.state = CTRL_SETUP
+     * i.e. armed but never submitted.
+     *
+     * Control.state == CTRL_SETUP is the safe-to-retire signal: USBH_HandleControl()
+     * submits the URB inside that branch and immediately moves to CTRL_SETUP_WAIT,
+     * so being *still* in CTRL_SETUP proves no transfer is in flight. Clearing in
+     * any later state would abort a live transfer; clearing here cannot.
+     *
+     * This cannot livelock either: nothing re-arms a request while the stack is in
+     * IDLE/WAIT_ATTACH, so this retires it once and enumeration is then free to
+     * arm and pump its own requests. */
+    if (((hUsbHostFS.gState == HOST_IDLE) ||
+         (hUsbHostFS.gState == HOST_DEV_WAIT_FOR_ATTACHMENT) ||
+         (hUsbHostFS.gState == HOST_DEV_DISCONNECTED)) &&
+        (hUsbHostFS.RequestState == CMD_WAIT) &&
+        (hUsbHostFS.Control.state == CTRL_SETUP))
     {
-      if ((hUsbHostFS.RequestState != CMD_SEND) ||
-          (hUsbHostFS.Control.state != CTRL_IDLE))
-      {
-        ResetControlPath();
-      }
+      ResetControlPath();
     }
 
     SuperviseLink();
