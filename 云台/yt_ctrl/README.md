@@ -111,19 +111,34 @@ APP_Motor_Task();        /* 非阻塞 tick：每 200ms 发一次读位置请求 
 
 K230 会自己复位（硬件看门狗、supervisor、掉电重启）。复位会重建 CDC 实例，
 主机这边所有挂在这个实例上的东西（未完成的 IN 传输、DTR 状态、收到一半的字节）
-全部作废。处理不好就会出现「K230 一复位，STM32 再也不响应坐标」——这就是曾经
-最难查的 bug。现在的防护有四层：
+全部作废。处理不好就会出现「K230 一复位，STM32 再也不响应坐标」。
+
+**根因（板上有实测确认）**：`USBH_CtlReq()` 是两段式状态机——第一次调用把
+`RequestState` 置为 `CMD_WAIT` 并挂上 SETUP，后续每次调用把它推进一格，**只有正常
+完成才会把 `RequestState` 复位成 `CMD_SEND`**。如果挂上请求后自己走开（DTR 请求超时
+放弃就是这种情况），`RequestState` 会永久停在 `CMD_WAIT`。此后整个栈里**所有**控制
+传输（SET_ADDRESS、GET_DESCRIPTOR、SET_CONFIGURATION…）都会走错分支、去"推进一个
+已经死掉的旧请求"，枚举再也不可能前进：`device.address` 停在 0、`EnumState` 停在
+IDLE、主机明明看到设备在位却永久收不到数据。
+
+现在的防护分四层：
 
 | 层 | 机制 | 位置 |
 |----|------|------|
-| 链路 | 每次 READY 边沿清空队列 + 递增 `s_link_gen`；READY 前先丢弃挂起的传输 | `bsp_usb_cdc.c` |
-| 传输 | 每秒重发一次 `SET_CONTROL_LINE_STATE`（DTR/RTS），把静默复位的对端唤醒；连续失败 3 次判定链路已死，强制 `USBH_ReEnumerate()` | `bsp_usb_cdc.c` |
-| 解析 | 收到 `$` 就丢弃缓冲区重新起帧，复位时的启动日志/半截帧不会污染后续帧 | `protocol_target.c` |
+| 控制管道 | `ResetControlPath()`：超时/失败放弃请求时，以及链路丢失时，把 `RequestState`/`Control.state` 显式复位；**只在栈自己没有在用控制管道时才动**（`HOST_DEV_ATTACHED`…`HOST_CLASS_REQUEST` 期间 `CMD_WAIT` 是正常的，这里清掉反而会让枚举每轮重来、永远走不完） | `bsp_usb_cdc.c` |
+| 链路 | 每次 READY 边沿清空队列 + 递增 `s_link_gen` | `bsp_usb_cdc.c` |
+| 传输 | 每秒重发 `SET_CONTROL_LINE_STATE`（DTR/RTS），唤醒静默复位的对端；连续失败 3 次判链路已死 | `bsp_usb_cdc.c` |
+| 解析 | 收到 `$` 就丢弃缓冲重新起帧，启动日志/半截帧不会污染后续帧 | `protocol_target.c` |
 | 应用 | 发现 `BSP_USB_CDC_LinkGen()` 变化就 Reset 解析器、清队列、灭 LED | `app_target.c` |
 
+重试策略是**指数退避、永不放弃**（10s→20s→40s→60s 封顶）。不要设硬上限：一次
+"对端还在重启"就用光配额会让板子永久变聋；也不要设太急——`USBH_ReEnumerate()`
+在 `PortEnabled == 0` 时是空操作，而强行重启 HCD 会在 K230 启动过程中反复打断枚举。
+**从未连上过的链路一律不干预**（K230 在 bootloader 阶段就拉高 D+，那时它的 USB 栈
+还不会应答），只在"曾经连上过、后来掉了"时才介入。
+
 注意**不能**用「多久没收到数据」当故障判据：K230 没识别到目标时本来就不发任何东西，
-CDC bulk IN 那时一直回 NAK，是正常空闲状态。按静默判故障会导致每两秒重枚举一次，
-比原 bug 更糟。
+CDC bulk IN 那时一直回 NAK，是正常空闲状态。
 
 **K230 端**配合的改动：
 - `send_target_line()` 遇到发送超时只暂停 2 秒再试探，不再像以前那样永久关闭坐标发送；
@@ -132,6 +147,33 @@ CDC bulk IN 那时一直回 NAK，是正常空闲状态。按静默判故障会�
   表现为掉线时画面卡顿），重连失败按 5s→30s 退避；
 - supervisor 只在**有客户端在看**时才把低帧率当故障复位，没人连的时候帧率低是正常的，
   以前不区分，网络一掉就 reset，等于主动制造断链。
+
+## 6.1 在线观察链路状态（不用串口）
+
+固件把 USB 链路状态发布到 `g_usb_diag[]`，可以直接用 ST-Link 读，不影响板子运行：
+
+```bash
+python tools/usb_state.py            # 10 次采样，间隔 2s
+python tools/usb_state.py 60 3       # 60 次采样，间隔 3s
+```
+
+输出形如：
+
+```
+[ 0] appli=2(READY     ) armed=1 gen=1 rx=341  dtr=2/0 recov=0 led=1 +341B LED-ON
+[ 9] appli=3(DISCONNECT) armed=0 gen=1 rx=341  dtr=0/0 recov=0 led=0
+[12] appli=3(DISCONNECT) armed=0 gen=1 rx=341  dtr=0/0 recov=1 led=0
+```
+
+- `appli` 0=IDLE 1=START 2=READY 3=DISCONNECT（2 才是链路正常）
+- `gen` 链路代数，K230 重新枚举后会 +1
+- `rx` 累计收到字节数（不增长不代表故障：没识别到目标时 K230 本就不发）
+- `recov` 强制重启次数，持续增长说明链路在反复掉
+- `led` 当前 LED1 状态
+
+`g_usb_diag` 里另有一份更细的 `gState / is_connected / PortEnabled / EnumState /
+Control.state / device.address`，排查枚举问题时看这几个字段。
+
 
 ---
 
