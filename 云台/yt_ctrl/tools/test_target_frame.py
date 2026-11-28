@@ -147,11 +147,38 @@ def parse(line):
     return [parse_segment(s) for s in segs]
 
 
+HB = "HB"   # marker for a parsed heartbeat, mirrors TARGET_PARSE_HEARTBEAT
+
+
+def parse_heartbeat(line):
+    """Parse '$H,<seq>*<CS>' -> HB or None (mirrors ParseHeartbeat in C)."""
+    if len(line) < 7 or len(line) >= LINE_MAX:
+        return None
+    if not line.startswith("$H,"):
+        return None
+    star = line.find("*")
+    if star < 0 or star + 2 >= len(line):
+        return None
+    hi, lo = hexval(line[star + 1]), hexval(line[star + 2])
+    if hi == 0xFF or lo == 0xFF:
+        return None
+    calc = 0
+    for k in range(1, star):
+        calc ^= ord(line[k])
+    if calc != ((hi << 4) | lo):
+        return None
+    digits = line[3:star]
+    if not digits or not digits.isdigit():
+        return None
+    return HB
+
+
 class StreamParser(object):
     """Byte-for-byte equivalent of protocol_target.c (ParseByte + ParseLine).
 
     Mirrors the '$' resync rule: a '$' always starts a new frame, so whatever
-    was buffered before it is discarded.
+    was buffered before it is discarded. Returns coordinate-frame tuples or the
+    HB marker.
     """
 
     def __init__(self):
@@ -160,9 +187,11 @@ class StreamParser(object):
     def feed(self, byte):
         if byte in "\r\n":
             line, self.buf = self.buf, ""
-            if line:
-                return parse(line)
-            return None
+            if not line:
+                return None
+            if line.startswith("$H,"):
+                return parse_heartbeat(line)
+            return parse(line)
         if byte == "$":
             self.buf = "$"
             return None
@@ -176,13 +205,17 @@ class StreamParser(object):
         return None
 
     def feed_str(self, text):
-        """Feed a whole chunk; return the frames completed inside it."""
+        """Feed a whole chunk; return everything completed inside it."""
         out = []
         for ch in text:
             r = self.feed(ch)
             if r is not None:
                 out.append(r)
         return out
+
+    def feed_frames(self, text):
+        """Same as feed_str but only coordinate frames (drop heartbeats)."""
+        return [r for r in self.feed_str(text) if r is not HB]
 
 
 def main():
@@ -247,7 +280,7 @@ def main():
     ]
     for name, stream in cases:
         p = StreamParser()
-        got = p.feed_str(stream)
+        got = p.feed_frames(stream)
         good = got and got[-1] == expect
         ok &= bool(good)
         print("  %-22s frames=%-2d last=%s" % (name, len(got), "OK" if good else "FAIL"))
@@ -258,6 +291,54 @@ def main():
     good = (len(got) == 0)
     ok &= good
     print("  %-22s frames=%d %s" % ("pure boot noise", len(got), "OK" if good else "FAIL"))
+
+    # --- heartbeat frame ($H,<seq>) --------------------------------------
+    print("\n=== heartbeat frames ===")
+
+    def hb(seq):
+        body = "H,%d" % (seq % 100)
+        c = 0
+        for x in body:
+            c ^= ord(x)
+        return "$%s*%02X" % (body, c)
+
+    for seq in (0, 1, 9, 99):
+        line = hb(seq)
+        good = parse_heartbeat(line) is HB
+        ok &= good
+        print("  %-22s %-12s %s" % ("hb seq=%d" % seq, line, "OK" if good else "FAIL"))
+
+    bad_hb = [
+        "$H,0*00",        # 校验错
+        "$H,*54",         # 没有数字
+        "$H,1x*00",       # 载荷含非数字
+        "$H*4B",          # 缺逗号/太短
+        hb(1)[:-1],       # 截断
+    ]
+    for b in bad_hb:
+        good = parse_heartbeat(b) is None
+        ok &= good
+        print("  %-22s %-12s %s" % ("reject", repr(b)[:12], "OK" if good else "FAIL"))
+
+    print("\n=== heartbeat + coordinates interleaved ===")
+    stream = (hb(1) + "\r\n" + hb(2) + "\r\n"
+              + frame + "\r\n" + hb(3) + "\r\n" + frame + "\r\n")
+    p = StreamParser()
+    all_msgs = p.feed_str(stream)
+    n_hb = sum(1 for m in all_msgs if m is HB)
+    frames = [m for m in all_msgs if m is not HB]
+    good = (n_hb == 3) and (len(frames) == 2) and (frames[-1] == expect)
+    ok &= good
+    print("  heartbeats=%d frames=%d %s"
+          % (n_hb, len(frames), "OK" if good else "FAIL"))
+
+    # 心跳永远不能污染坐标解析：全心跳流不应产出任何坐标帧
+    p = StreamParser()
+    only_hb = p.feed_frames(hb(0) + "\r\n" + hb(1) + "\r\n" + hb(2) + "\r\n")
+    good = (len(only_hb) == 0)
+    ok &= good
+    print("  %-22s frames=%d %s" % ("heartbeat-only stream", len(only_hb),
+                                    "OK" if good else "FAIL"))
 
     print("\nAll pass" if ok else "\nFAILURES")
 

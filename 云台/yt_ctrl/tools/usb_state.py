@@ -51,7 +51,8 @@ def find_cube():
 def load_syms():
     """Pick the symbols we care about out of the linker map."""
     want = ("s_rx_armed", "s_dtr_state", "s_link_gen", "s_dtr_fails",
-            "s_recoveries", "s_rx_bytes", "s_detected", "uwTick", "Appli_state")
+            "s_recoveries", "s_rx_bytes", "s_detected", "uwTick",
+            "Appli_state", "g_target_diag")
     found = {}
     with open(MAP, "r", encoding="utf-8", errors="replace") as f:
         for line in f:
@@ -100,6 +101,22 @@ def value(bs, addr, size):
     return v
 
 
+def hb_fields(bs, addr):
+    """Decode g_target_diag: [0]=alive [1..4]=age_ms LE32 [5]=hb count."""
+    if bs is None or addr not in bs:
+        return None, None
+    alive = bs.get(addr)
+    age = 0
+    for k in range(4):
+        b = bs.get(addr + 1 + k)
+        if b is None:
+            age = None
+            break
+        age |= b << (8 * k)
+    count = bs.get(addr + 5)
+    return alive, (age, count)
+
+
 def main():
     count = int(sys.argv[1]) if len(sys.argv) > 1 else 10
     gap = float(sys.argv[2]) if len(sys.argv) > 2 else 2.0
@@ -108,9 +125,11 @@ def main():
 
     lo = min(a for a, _ in syms.values())
     hi = max(a + s for a, s in syms.values())
+    diag_addr = syms["g_target_diag"][0]
 
     print("appli: 0=IDLE 1=START 2=READY 3=DISCONNECT   "
           "dtr: 0=idle 1=busy 2=done 3=fail")
+    print("hb: 1=心跳新鲜(K230 正常) 0=心跳超时(K230 异常，不处理坐标)")
     prev = None
     for i in range(count):
         bs = read_block(cube, lo, hi - lo)
@@ -118,6 +137,9 @@ def main():
             print("[%2d] SWD read failed" % i)
         else:
             d = {n: value(bs, a, s) for n, (a, s) in syms.items()}
+            alive, hb = hb_fields(bs, diag_addr)
+            age = hb[0] if hb else None
+            hbn = hb[1] if hb else None
             note = ""
             if prev:
                 if d["s_link_gen"] != prev["s_link_gen"]:
@@ -128,12 +150,11 @@ def main():
                         note += " +%dB" % delta
                 if d["s_detected"] != prev["s_detected"]:
                     note += " LED-%s" % ("ON" if d["s_detected"] else "OFF")
-            print("[%2d] appli=%d(%-10s) armed=%s gen=%s rx=%-7s dtr=%s/%s "
-                  "recov=%s led=%s%s"
+            print("[%2d] appli=%d(%-10s) gen=%s rx=%-7s recov=%-2s "
+                  "hb=%s age=%-6s n=%-3s led=%s%s"
                   % (i, d["Appli_state"], APPLI.get(d["Appli_state"], "?"),
-                     d["s_rx_armed"], d["s_link_gen"], d["s_rx_bytes"],
-                     d["s_dtr_state"], d["s_dtr_fails"],
-                     d["s_recoveries"], d["s_detected"], note))
+                     d["s_link_gen"], d["s_rx_bytes"], d["s_recoveries"],
+                     alive, age, hbn, d["s_detected"], note))
             prev = d
         if i != count - 1:
             time.sleep(gap)

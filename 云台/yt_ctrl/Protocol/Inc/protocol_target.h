@@ -2,20 +2,39 @@
 /**
   ******************************************************************************
   * @file    protocol_target.h
-  * @brief   Protocol 层 - K230 靶心坐标帧协议（大/中/小三圆）
+  * @brief   Protocol 层 - K230 靶心坐标帧 + 心跳帧协议
   *
-  * @details 协议（仅识别到目标时 K230 才发送，未识别到不发送）：
+  * @details 两种帧共用同一条 USB-CDC，都以 '$' 开头、以 '*<CS>' 结尾：
   *
-  *     $P,<sz>,<x>,<y>,<src>|<sz>,<x>,<y>,<src>|<sz>,<x>,<y>,<src>*<CS>\n
+  *   1) 坐标帧 —— 只在识别到目标时发送，没识别到就不发
   *
-  *   sz   : 0=大圆, 1=中圆, 2=小圆（由同图比例聚类判定）
-  *   x/y  : 靶心像素坐标；未识别到的段为空
-  *   src  : 'B'=框+圆, 'F'=仅框, 'C'=仅圆, 'N'=未识别到
-  *   CS   : '$' 后到 '*' 前所有字符的逐字节异或（2 位大写十六进制）
+  *      $P,<sz>,<x>,<y>,<src>|<sz>,<x>,<y>,<src>|<sz>,<x>,<y>,<src>*<CS>\n
   *
-  *   例： $P,0,320,240,B|1,,,N|2,150,120,B*4E
+  *      sz   : 0=大圆, 1=中圆, 2=小圆（由同图比例聚类判定）
+  *      x/y  : 靶心像素坐标；未识别到的段为空
+  *      src  : 'B'=框+圆, 'F'=仅框, 'C'=仅圆, 'N'=未识别到
   *
-  *   STM32 靠 500ms 超时判定目标丢失并灭 LED。
+  *      例： $P,0,320,240,B|1,,,N|2,150,120,B*4E
+  *
+  *   2) 心跳帧 —— 只要 K230 的脚本还活着就持续发送，与有没有识别到目标无关
+  *
+  *      $H,<seq>*<CS>\n
+  *
+  *      seq  : 0..99 循环递增，STM32 不用它做逻辑，但它在动就说明对方不是
+  *             卡在某个死循环里重复吐同一行
+  *
+  *      例： $H,7*1E
+  *
+  *   CS : '$' 后到 '*' 前所有字符的逐字节异或（2 位大写十六进制），两种帧一致
+  *
+  *   为什么需要心跳：
+  *     坐标帧是"有目标才发"的，所以"没有数据"既可能是没识别到目标，也可能是
+  *     K230 挂了/脚本崩了/链路断了。两者在字节流上完全一样，STM32 无从区分。
+  *     有了心跳，"链路活着但没有目标"与"链路死了"就能分开判断：
+  *       - 心跳新鲜 -> 链路正常，此时才处理坐标帧
+  *       - 心跳超时 -> 认定 K230 异常，丢弃坐标逻辑、强制灭灯
+  *
+  *   超时门限见 Application 层 TARGET_HEARTBEAT_TIMEOUT_MS。
   ******************************************************************************
   */
 /* USER CODE END Header */
@@ -37,6 +56,11 @@ extern "C" {
 #define TARGET_SRC_NONE          0x4EU   /* 'N' */
 #define TARGET_CIRCLE_COUNT      3U      /* 大/中/小三段 */
 #define TARGET_LINE_MAX          64U     /* 单行最大缓存长度 */
+
+/* Protocol_Target_ParseByte() 的返回码 */
+#define TARGET_PARSE_NONE        0U      /* 还没凑够一帧 / 校验失败 / 未知帧 */
+#define TARGET_PARSE_FRAME       1U      /* 解出一帧坐标数据，out 有效 */
+#define TARGET_PARSE_HEARTBEAT   2U      /* 解出一帧心跳，out 不变 */
 
 /* Exported types ------------------------------------------------------------*/
 
@@ -62,10 +86,10 @@ typedef struct
 void Protocol_Target_Reset(void);
 
 /**
-  * @brief 流式解析：逐字节喂入，成功解出一帧时返回 1 并填充 out
+  * @brief 流式解析：逐字节喂入，按返回码区分坐标帧 / 心跳帧
   * @param ch  : 输入字节
-  * @param out : 解析结果（仅返回 1 时有效）
-  * @retval 1=收到有效帧, 0=尚未完成/校验失败
+  * @param out : 坐标解析结果（仅返回 TARGET_PARSE_FRAME 时有效）
+  * @retval TARGET_PARSE_NONE / TARGET_PARSE_FRAME / TARGET_PARSE_HEARTBEAT
   */
 uint8_t Protocol_Target_ParseByte(uint8_t ch, TargetInfo_t *out);
 

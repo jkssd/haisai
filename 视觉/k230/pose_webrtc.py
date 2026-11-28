@@ -151,11 +151,35 @@ def line_intersect(p1, p2, p3, p4):
 #   CS   : '$' 之后到 '*' 前所有字符的逐字节异或，2 位大写十六进制
 #   例   : $P,0,320,240,B|1,,,N|2,150,120,B*4E
 #
-# 没有任何圆时不发送任何数据；STM32 侧 500ms 无帧 => LED1 灭。
+# 没有任何圆时不发送坐标帧；STM32 侧 500ms 无坐标帧 => LED1 灭。
 TARGET_TX_ENABLE = bool(CFG.get("target_tx_enable", True))
 TARGET_TX_HZ = int(CFG.get("target_tx_hz") or 5)
 TARGET_TX_GAP_MS = max(1, 1000 // max(1, TARGET_TX_HZ))
 _SRC_BY_CHAR = {"B": "B", "F": "F", "C": "C"}
+
+# --- 心跳帧 -> STM32 -------------------------------------------------------
+# 坐标帧是「识别到才发」的，所以 STM32 光看有没有数据分不清「没识别到目标」
+# 和「K230 挂了」。心跳帧与目标无关、持续发送，用来证明这条链路和脚本还活着：
+#
+#   $H,<seq>*<CS>\n
+#
+#   seq : 0..99 循环递增（STM32 不用它，但它在动说明没卡在死循环里）
+#   CS  : 与坐标帧同样算法
+#
+# 间隔取 500ms：STM32 侧超时门限 1500ms（漏 3 次才判死），
+# 检测延迟约 1.5s，而多出来的流量只有每 500ms 十来个字节。
+HEARTBEAT_ENABLE = bool(CFG.get("heartbeat_enable", True))
+HEARTBEAT_HZ = int(CFG.get("heartbeat_hz") or 2)
+HEARTBEAT_GAP_MS = max(100, 1000 // max(1, HEARTBEAT_HZ))
+
+
+def build_heartbeat_line(seq):
+    """打包一帧心跳。"""
+    body = "H,%d" % (int(seq) % 100)
+    chk = 0
+    for c in body:
+        chk ^= ord(c)
+    return "$%s*%02X" % (body, chk)
 
 
 def build_target_line(targets, width, height):
@@ -571,6 +595,8 @@ def run():
     ratios = []
     circles = []
     next_target_tx_ms = 0          # 靶心帧发送节拍
+    next_hb_ms = 0                 # 心跳帧发送节拍（独立于坐标帧）
+    hb_seq = 0                     # 心跳序号 0..99
 
     try:
         while True:
@@ -790,6 +816,16 @@ def run():
 
                 targets_ready = True
             T_AI += time.ticks_diff(time.ticks_ms(), _t1)
+
+            # 心跳帧：与有没有识别到目标无关，只要脚本还在跑就一直发。
+            # STM32 用它判断 K230 是否正常：心跳新鲜才处理坐标帧、才允许点灯。
+            # 放在坐标帧之前，保证链路刚起来时先有心跳、坐标随后才被采纳。
+            if HEARTBEAT_ENABLE:
+                _now_hb = time.ticks_ms()
+                if time.ticks_diff(_now_hb, next_hb_ms) >= 0:
+                    next_hb_ms = time.ticks_add(_now_hb, HEARTBEAT_GAP_MS)
+                    send_target_line(build_heartbeat_line(hb_seq))
+                    hb_seq = (hb_seq + 1) % 100
 
             # 把靶心坐标（或丢失帧）经 USB-CDC 发给上位机 -> STM32
             if TARGET_TX_ENABLE:

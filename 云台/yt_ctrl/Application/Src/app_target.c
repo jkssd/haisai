@@ -2,15 +2,18 @@
 /**
   ******************************************************************************
   * @file    app_target.c
-  * @brief   Application - K230 target detection state machine
+  * @brief   Application - K230 link health + target detection state machine
   *
-  * @note    Resynchronises on every K230 (re-)enumeration.
-  *          The K230 reboots on its own watchdog; when it does, any partially
-  *          received frame in the protocol parser is garbage from the previous
-  *          incarnation and must be thrown away. Otherwise the tail of that
-  *          frame is glued onto the head of the first real frame and the parser
-  *          rejects everything from then on -- which looks exactly like
-  *          "STM32 stopped responding to K230 coordinates".
+  * @note    为什么需要心跳：
+  *          坐标帧是"识别到目标才发"的，所以"没有数据"既可能是没识别到目标，
+  *          也可能是 K230 崩了/链路断了。两者在字节流上完全一样。心跳帧
+  *          ($H,<seq>) 与目标无关、持续发送，把这两种情况区分开：
+  *
+  *            - 心跳新鲜  -> 链路正常，此时才处理坐标帧、才允许点灯
+  *            - 心跳超时  -> 认定 K230 异常，丢弃坐标逻辑并强制灭灯
+  *
+  *          这样 LED 亮 == "链路活着 且 真的拿到了圆心坐标"，不会因为
+  *          残留的半截帧或恢复瞬间的脏数据误亮。
   ******************************************************************************
   */
 /* USER CODE END Header */
@@ -21,13 +24,26 @@
 #include "protocol_target.h"
 
 /* Private defines -----------------------------------------------------------*/
-#define TARGET_TIMEOUT_MS   500U   /* no valid frame within this window -> target lost */
+/* 最后一次有效坐标帧之后多久算目标丢失（与心跳无关，纯目标层面） */
+#define TARGET_TIMEOUT_MS   500U
+/* 心跳超时：K230 每 500ms 发一次，连续漏 3 次才判定链路异常。
+ * 留这么大余量是因为 K230 在跑 AI/编码时偶尔会被主循环推迟几十到几百毫秒，
+ * 卡得太紧会误判成掉线并闪灯。 */
+#define TARGET_HEARTBEAT_TIMEOUT_MS   1500U
 
 /* Private variables ---------------------------------------------------------*/
-static uint8_t      s_detected = 0U;         /* current detection state */
-static uint32_t     s_last_frame_tick = 0U;  /* tick of the last valid frame */
+static uint8_t      s_detected = 0U;         /* LED / 目标状态 */
+static uint32_t     s_last_frame_tick = 0U;  /* 最近一次有效坐标帧 */
 static TargetInfo_t s_target;
-static uint8_t      s_link_gen = 0U;         /* last seen USB link generation */
+static uint8_t      s_link_gen = 0U;         /* 上次见到的 USB 链路代数 */
+
+static uint8_t      s_hb_seen = 0U;          /* 是否收到过心跳 */
+static uint32_t     s_hb_tick = 0U;          /* 最近一次心跳时刻 */
+static uint16_t     s_hb_count = 0U;         /* 心跳累计（诊断） */
+static uint8_t      s_link_alive = 0U;       /* 心跳判定结果 */
+
+/* 供 SWD 观察（不参与逻辑）：[0]=alive [1..4]=心跳年龄(ms,LE) [5]=心跳计数 */
+volatile uint8_t g_target_diag[6];
 
 static void ApplyLed(uint8_t on)
 {
@@ -41,6 +57,19 @@ void APP_Target_Init(void)
   s_detected = 0U;
   s_last_frame_tick = 0U;
   s_link_gen = BSP_USB_CDC_LinkGen();
+
+  s_hb_seen = 0U;
+  s_hb_tick = 0U;
+  s_hb_count = 0U;
+  s_link_alive = 0U;
+
+  g_target_diag[0] = 0U;
+  g_target_diag[1] = 0U;
+  g_target_diag[2] = 0U;
+  g_target_diag[3] = 0U;
+  g_target_diag[4] = 0U;
+  g_target_diag[5] = 0U;
+
   Protocol_Target_Reset();
   /* initial state: LED off */
   HAL_GPIO_WritePin(LED1_GPIO_Port, LED1_Pin, GPIO_PIN_RESET);
@@ -49,40 +78,71 @@ void APP_Target_Init(void)
 void APP_Target_Task(void)
 {
   uint8_t ch;
+  uint8_t r;
   uint8_t got_frame;
   uint8_t has_circle;
   uint8_t i;
   uint8_t gen;
+  uint32_t now;
 
-  /* 0) K230 rebooted / re-enumerated -> our parser state is stale */
+  /* 0) K230 重新枚举了 -> 之前的解析状态和"心跳已见"全部作废 */
   gen = BSP_USB_CDC_LinkGen();
   if (gen != s_link_gen)
   {
     s_link_gen = gen;
-    Protocol_Target_Reset();          /* drop the half-received frame */
-    BSP_USB_CDC_Flush();              /* drop any queued bytes for the old link */
+    Protocol_Target_Reset();
+    BSP_USB_CDC_Flush();
     s_last_frame_tick = 0U;
+    s_hb_seen = 0U;
+    s_link_alive = 0U;
     if (s_detected)
     {
       ApplyLed(0U);
     }
   }
 
-  /* 1) feed USB-CDC bytes into the protocol parser */
+  /* 1) 消化 USB-CDC 字节：心跳更新链路活性，坐标帧先记下来 */
   got_frame = 0U;
   while (BSP_USB_CDC_GetChar(&ch))
   {
-    if (Protocol_Target_ParseByte(ch, &s_target))
+    r = Protocol_Target_ParseByte(ch, &s_target);
+    if (r == TARGET_PARSE_HEARTBEAT)
+    {
+      s_hb_tick = HAL_GetTick();
+      s_hb_seen = 1U;
+      if (s_hb_count < 0xFFFFU) { s_hb_count++; }
+    }
+    else if (r == TARGET_PARSE_FRAME)
     {
       got_frame = 1U;
       s_last_frame_tick = HAL_GetTick();
     }
+    else
+    {
+      /* 未完成/校验失败：什么都不做 */
+    }
   }
 
-  /* 2) valid coordinate frame received:
-   *    if any of the 3 segments carries a circle center (src='B' or 'C'), LED1 on;
-   *    box-only (src='F') or nothing detected -> LED1 off. */
-  if (got_frame)
+  /* 2) 判定链路是否活着 */
+  now = HAL_GetTick();
+  if (s_hb_seen && ((now - s_hb_tick) <= TARGET_HEARTBEAT_TIMEOUT_MS))
+  {
+    s_link_alive = 1U;
+  }
+  else
+  {
+    if (s_link_alive)
+    {
+      /* 刚刚掉线：丢弃半截帧并灭灯，避免恢复瞬间用脏数据误判 */
+      Protocol_Target_Reset();
+      ApplyLed(0U);
+      s_last_frame_tick = 0U;
+    }
+    s_link_alive = 0U;
+  }
+
+  /* 3) 只有链路活着才处理坐标判断 */
+  if (s_link_alive && got_frame)
   {
     has_circle = 0U;
     for (i = 0U; i < TARGET_CIRCLE_COUNT; i++)
@@ -95,20 +155,37 @@ void APP_Target_Task(void)
         break;
       }
     }
-
     if ((has_circle ? 1U : 0U) != s_detected)
     {
       ApplyLed(has_circle);
     }
   }
-  /* 3) no frame within timeout -> target lost, LED off */
-  else if (s_detected && (HAL_GetTick() - s_last_frame_tick) > TARGET_TIMEOUT_MS)
+  /* 4) 链路正常但目标在超时内没再出现 -> 灭灯 */
+  else if (s_link_alive && s_detected &&
+           ((now - s_last_frame_tick) > TARGET_TIMEOUT_MS))
   {
     ApplyLed(0U);
   }
+  else
+  {
+    /* 链路不活着：LED 已在上面被强制熄灭了，这里什么都不做 */
+  }
+
+  /* 诊断快照 */
+  g_target_diag[0] = s_link_alive;
+  g_target_diag[1] = (uint8_t)((now - s_hb_tick) & 0xFFU);
+  g_target_diag[2] = (uint8_t)(((now - s_hb_tick) >> 8) & 0xFFU);
+  g_target_diag[3] = (uint8_t)(((now - s_hb_tick) >> 16) & 0xFFU);
+  g_target_diag[4] = (uint8_t)(((now - s_hb_tick) >> 24) & 0xFFU);
+  g_target_diag[5] = (uint8_t)(s_hb_count & 0xFFU);
 }
 
 uint8_t APP_Target_IsDetected(void)
 {
   return s_detected;
+}
+
+uint8_t APP_Target_IsLinkAlive(void)
+{
+  return s_link_alive;
 }

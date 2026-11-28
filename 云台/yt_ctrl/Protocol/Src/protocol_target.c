@@ -165,6 +165,46 @@ static uint8_t ParseLine(const char *line, TargetInfo_t *out)
   return 1U;
 }
 
+/**
+  * @brief 解析心跳帧 "$H,<seq>*<CS>"
+  * @details 与坐标帧共用 '$' 起帧与异或校验，只是载荷不同。
+  *          载荷必须是纯数字，且紧贴 '*'，避免把 "$H,1x*.." 之类当合法帧。
+  * @retval 1=合法心跳
+  */
+static uint8_t ParseHeartbeat(const char *line)
+{
+  const char *star;
+  const char *p;
+  uint8_t  hi, lo, calc = 0U;
+  uint8_t  len = 0U;
+  uint16_t seq;
+
+  while (line[len] != '\0' && len < TARGET_LINE_MAX) { len++; }
+  if (len < 7U) { return 0U; }            /* 最短 "$H,0*1E" */
+
+  if (line[0] != '$' || line[1] != 'H' || line[2] != ',') { return 0U; }
+
+  star = NULL;
+  for (p = line + 1; *p != '\0'; p++)
+  {
+    if (*p == '*') { star = p; break; }
+  }
+  if (star == NULL) { return 0U; }
+  if (star[1] == '\0' || star[2] == '\0') { return 0U; }
+
+  hi = HexVal(star[1]);
+  lo = HexVal(star[2]);
+  if (hi == 0xFFU || lo == 0xFFU) { return 0U; }
+  for (p = &line[1]; p < star; p++) { calc ^= (uint8_t)(*p); }
+  if (calc != (uint8_t)((hi << 4) | lo)) { return 0U; }
+
+  /* 载荷：$ 之后是 "H,<digits>"，数字后必须正好是 '*' */
+  p = ParseUint(&line[3], &seq);
+  if (p == NULL || p != star) { return 0U; }
+
+  return 1U;
+}
+
 /* 对外接口 ------------------------------------------------------------------*/
 void Protocol_Target_Reset(void)
 {
@@ -173,7 +213,7 @@ void Protocol_Target_Reset(void)
 
 uint8_t Protocol_Target_ParseByte(uint8_t ch, TargetInfo_t *out)
 {
-  if (out == NULL) { return 0U; }
+  if (out == NULL) { return TARGET_PARSE_NONE; }
 
   if (ch == '\n' || ch == '\r')
   {
@@ -181,9 +221,15 @@ uint8_t Protocol_Target_ParseByte(uint8_t ch, TargetInfo_t *out)
     {
       s_line[s_line_len] = '\0';
       s_line_len = 0U;
-      if (ParseLine(s_line, out)) { return 1U; }
+
+      if ((s_line[0] == '$') && (s_line[1] == 'H') && (s_line[2] == ','))
+      {
+        return ParseHeartbeat(s_line) ? TARGET_PARSE_HEARTBEAT
+                                      : TARGET_PARSE_NONE;
+      }
+      if (ParseLine(s_line, out)) { return TARGET_PARSE_FRAME; }
     }
-    return 0U;
+    return TARGET_PARSE_NONE;
   }
 
   /*
@@ -202,7 +248,7 @@ uint8_t Protocol_Target_ParseByte(uint8_t ch, TargetInfo_t *out)
   {
     s_line[0] = (char)ch;
     s_line_len = 1U;
-    return 0U;
+    return TARGET_PARSE_NONE;
   }
 
   if (ch >= 0x20U && ch < 0x7FU)
@@ -222,5 +268,5 @@ uint8_t Protocol_Target_ParseByte(uint8_t ch, TargetInfo_t *out)
   {
     s_line_len = 0U;
   }
-  return 0U;
+  return TARGET_PARSE_NONE;
 }
