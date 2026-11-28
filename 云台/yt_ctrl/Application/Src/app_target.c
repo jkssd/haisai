@@ -46,8 +46,19 @@ static uint32_t     s_hb_tick = 0U;          /* 最近一次心跳时刻 */
 static uint16_t     s_hb_count = 0U;         /* 心跳累计（诊断） */
 static uint8_t      s_link_alive = 0U;       /* 心跳判定结果 */
 
-/* 供 SWD 观察（不参与逻辑）：[0]=alive [1..4]=心跳年龄(ms,LE) [5]=心跳计数 */
-volatile uint8_t g_target_diag[6];
+/* K230 卡顿诊断（随心跳帧带回，只用于观察） */
+static uint16_t     s_worst_gap = 0U;        /* 见过的最慢一轮 */
+static uint8_t      s_worst_phase = 0U;      /* 那轮的阶段 */
+static uint16_t     s_last_gap = 0U;         /* 最近一帧报的耗时 */
+static uint8_t      s_stall_count = 0U;      /* >1s 的次数 */
+
+/* 供 SWD 观察（不参与逻辑）：
+ *   [0]=alive [1..4]=心跳年龄(ms,LE) [5]=心跳计数
+ *   [6..7]=K230 报告的主循环最慢一轮耗时 (LE16)
+ *   [8]=那一轮最耗时的阶段编号   [9]=收到过的最差耗时低字节
+ *   [10]=最差耗时高字节          [11]=超过 1000ms 的次数
+ */
+volatile uint8_t g_target_diag[12];
 
 static void ApplyLed(uint8_t on)
 {
@@ -112,9 +123,26 @@ void APP_Target_Task(void)
     r = Protocol_Target_ParseByte(ch, &s_target);
     if (r == TARGET_PARSE_HEARTBEAT)
     {
+      const TargetHeartbeat_t *hb = Protocol_Target_LastHeartbeat();
+
       s_hb_tick = HAL_GetTick();
       s_hb_seen = 1U;
       if (s_hb_count < 0xFFFFU) { s_hb_count++; }
+
+      /* K230 报告的主循环卡顿（诊断用，不参与判定） */
+      if ((hb != NULL) && (hb->gap_ms > 0U))
+      {
+        s_last_gap = hb->gap_ms;
+        if (hb->gap_ms > s_worst_gap)
+        {
+          s_worst_gap = hb->gap_ms;
+          s_worst_phase = hb->phase;
+        }
+        if (hb->gap_ms > 1000U)
+        {
+          if (s_stall_count < 0xFFU) { s_stall_count++; }
+        }
+      }
     }
     else if (r == TARGET_PARSE_FRAME)
     {
@@ -182,6 +210,12 @@ void APP_Target_Task(void)
   g_target_diag[3] = (uint8_t)(((now - s_hb_tick) >> 16) & 0xFFU);
   g_target_diag[4] = (uint8_t)(((now - s_hb_tick) >> 24) & 0xFFU);
   g_target_diag[5] = (uint8_t)(s_hb_count & 0xFFU);
+  g_target_diag[6] = (uint8_t)(s_last_gap & 0xFFU);
+  g_target_diag[7] = (uint8_t)((s_last_gap >> 8) & 0xFFU);
+  g_target_diag[8] = s_worst_phase;
+  g_target_diag[9] = (uint8_t)(s_worst_gap & 0xFFU);
+  g_target_diag[10] = (uint8_t)((s_worst_gap >> 8) & 0xFFU);
+  g_target_diag[11] = s_stall_count;
 }
 
 uint8_t APP_Target_IsDetected(void)

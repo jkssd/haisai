@@ -172,10 +172,24 @@ HEARTBEAT_ENABLE = bool(CFG.get("heartbeat_enable", True))
 HEARTBEAT_HZ = int(CFG.get("heartbeat_hz") or 2)
 HEARTBEAT_GAP_MS = max(100, 1000 // max(1, HEARTBEAT_HZ))
 
+# 诊断阶段编号：心跳帧会把「最近一段里主循环最慢的一轮」的耗时和阶段带回去，
+# 这样不用接串口，STM32 侧就能看到 K230 到底卡在哪一步。
+PH_NONE = 0        # 未知/未测量到
+PH_GET = 1         # 取编码码流 GetStream
+PH_SNAP = 2        # 抓帧 snapshot(chn1)
+PH_IMG = 3         # 转 image
+PH_AI = 4          # 识别（snapshot chn2 + KPU + 后处理）
+PH_SEND = 5        # 发坐标帧 / 心跳
+PH_DRAW = 6        # 画框
+PH_CSC = 7         # RGB->YUV + SendFrame
+PH_SHOW = 8        # 刷屏 Display.show_image
+PH_TAIL = 9        # RSSI / reap / 统计
+PH_OTHER = 10      # 其余未计时部分
 
-def build_heartbeat_line(seq):
-    """打包一帧心跳。"""
-    body = "H,%d" % (int(seq) % 100)
+
+def build_heartbeat_line(seq, gap_ms=0, phase=0):
+    """打包一帧心跳；后两个字段是诊断信息（可选，STM32 侧允许缺省）。"""
+    body = "H,%d,%d,%d" % (int(seq) % 100, int(gap_ms), int(phase))
     chk = 0
     for c in body:
         chk ^= ord(c)
@@ -603,6 +617,21 @@ def run():
     next_hb_ms = 0                 # 心跳帧发送节拍（独立于坐标帧）
     hb_seq = 0                     # 心跳序号 0..99
 
+    # --- 主循环分段计时（诊断用）---------------------------------------
+    # 记录「最近一段里最慢的一轮」是哪个阶段、耗时多久，随心跳帧发回 STM32。
+    # 用列表而不是 nonlocal，MicroPython 上更稳且开销极小。
+    _lap_t = [time.ticks_ms()]
+    _lap_worst = [0, PH_NONE]      # [耗时ms, 阶段]
+
+    def lap(phase):
+        """标记一个阶段结束，并更新最慢记录。"""
+        now_ms = time.ticks_ms()
+        d = time.ticks_diff(now_ms, _lap_t[0])
+        _lap_t[0] = now_ms
+        if d > _lap_worst[0]:
+            _lap_worst[0] = d
+            _lap_worst[1] = phase
+
     try:
         while True:
             os.exitpoint()
@@ -662,17 +691,20 @@ def run():
                     enc.ReleaseStream(data)
             pending_feed = False
             T_GET += time.ticks_diff(time.ticks_ms(), _t5)
+            lap(PH_GET)
 
             # 1) 取一帧（dump_frame 拿到帧对象，to_image 得到可绘制视图，
             #    画完再用 CSC 转成 YUV 送编码器 —— 这样推流画面带识别框）
             _t0 = time.ticks_ms()
             fi = sen.snapshot(chn=CAM_CHN_ID_1, dump_frame=True)
             T_SNAP += time.ticks_diff(time.ticks_ms(), _t0)
+            lap(PH_SNAP)
             if fi is None:
                 continue
             _ti = time.ticks_ms()
             img = fi.v_frame.to_image()
             T_IMG += time.ticks_diff(time.ticks_ms(), _ti)
+            lap(PH_IMG)
 
             # 新会话连上时立刻请求一个关键帧，并补发 SPS/PPS
             if server.need_keyframe():
@@ -821,6 +853,7 @@ def run():
 
                 targets_ready = True
             T_AI += time.ticks_diff(time.ticks_ms(), _t1)
+            lap(PH_AI)
 
             # 心跳帧：与有没有识别到目标无关，只要脚本还在跑就一直发。
             # STM32 用它判断 K230 是否正常：心跳新鲜才处理坐标帧、才允许点灯。
@@ -829,8 +862,13 @@ def run():
                 _now_hb = time.ticks_ms()
                 if time.ticks_diff(_now_hb, next_hb_ms) >= 0:
                     next_hb_ms = time.ticks_add(_now_hb, HEARTBEAT_GAP_MS)
-                    send_target_line(build_heartbeat_line(hb_seq))
+                    # 带上「上一段里最慢的一轮」的耗时与阶段，STM32 侧可读
+                    send_target_line(build_heartbeat_line(
+                        hb_seq, _lap_worst[0], _lap_worst[1]))
                     hb_seq = (hb_seq + 1) % 100
+                    _lap_worst[0] = 0
+                    _lap_worst[1] = PH_NONE
+                    lap(PH_SEND)        # 心跳本身也算一次发送耗时
 
             # 把靶心坐标（或丢失帧）经 USB-CDC 发给上位机 -> STM32
             if TARGET_TX_ENABLE:
@@ -838,6 +876,7 @@ def run():
                 if time.ticks_diff(_now_tx, next_target_tx_ms) >= 0:
                     next_target_tx_ms = time.ticks_add(_now_tx, TARGET_TX_GAP_MS)
                     send_target_line(build_target_line(targets, W, H))
+                    lap(PH_SEND)
 
             _t2 = time.ticks_ms()
             for t in targets:
@@ -867,6 +906,7 @@ def run():
                 pass
 
             T_DRAW += time.ticks_diff(time.ticks_ms(), _t2)
+            lap(PH_DRAW)
             # 3) 画好的这帧转 YUV 后送编码器（推流画面因此带识别框）
             _t3 = time.ticks_ms()
             yuv = None
@@ -889,6 +929,7 @@ def run():
                         if frames < 3:
                             log("SendFrame failed: %s" % e)
                     T_FEED += time.ticks_diff(time.ticks_ms(), _tf)
+                    lap(PH_CSC)
 
             T_CSC += time.ticks_diff(time.ticks_ms(), _t3)
             _t4 = time.ticks_ms()
@@ -914,6 +955,7 @@ def run():
                 pass
 
             T_SHOW += time.ticks_diff(time.ticks_ms(), _t4)
+            lap(PH_SHOW)
             # 4) 取码流已挪到下一轮开头（见步骤 0）：这里只记账，下一轮去取
             if fed:
                 pending_feed = True
@@ -1016,6 +1058,7 @@ def run():
                 gated = 0
                 n_show = 0
                 t_stat = now
+                lap(PH_TAIL)
                 sent_bytes = 0
                 frames = 0
                 n_hdr = 0

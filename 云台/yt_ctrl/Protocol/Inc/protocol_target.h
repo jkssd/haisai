@@ -80,6 +80,19 @@ typedef struct
   TargetCircle_t circle[TARGET_CIRCLE_COUNT];  /*!< [0]=大 [1]=中 [2]=小 */
 } TargetInfo_t;
 
+/**
+  * @brief 心跳帧附带的可选诊断字段
+  * @note  K230 侧统计"主循环最慢一轮"的耗时和所在阶段，随心跳发回来。
+  *        不接串口也能从 STM32 侧读出来，用于定位 K230 卡顿。
+  *        老格式 "$H,<seq>" 不带这两个字段，此时两者为 0。
+  */
+typedef struct
+{
+  uint16_t seq;      /*!< 序号 0..99 */
+  uint16_t gap_ms;   /*!< 最近一段时间内主循环最慢一轮的耗时（ms） */
+  uint8_t  phase;    /*!< 那一轮里最耗时的阶段编号，0=未知 */
+} TargetHeartbeat_t;
+
 /* Exported function prototypes ----------------------------------------------*/
 
 /** 复位解析器状态 */
@@ -92,6 +105,12 @@ void Protocol_Target_Reset(void);
   * @retval TARGET_PARSE_NONE / TARGET_PARSE_FRAME / TARGET_PARSE_HEARTBEAT
   */
 uint8_t Protocol_Target_ParseByte(uint8_t ch, TargetInfo_t *out);
+
+/**
+  * @brief 取最近一次心跳帧附带的诊断字段（见 TargetHeartbeat_t）
+  * @retval 指向内部静态结构的指针；未收到过心跳时各字段为 0
+  */
+const TargetHeartbeat_t *Protocol_Target_LastHeartbeat(void);
 
 #ifdef __cplusplus
 }

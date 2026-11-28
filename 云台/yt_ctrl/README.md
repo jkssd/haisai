@@ -211,6 +211,38 @@ python tools/usb_state.py 60 3       # 60 次采样，间隔 3s
 `g_usb_diag` 里另有一份更细的 `gState / is_connected / PortEnabled / EnumState /
 Control.state / device.address`，排查枚举问题时看这几个字段。
 
+### 6.2 用 STM32 当 K230 的调试控制台
+
+K230 插在 STM32 上时没有串口可看，所以心跳帧顺便把 K230 的卡顿诊断带回来：
+
+```
+$H,<seq>,<gap_ms>,<phase>*<CS>       例：$H,7,3800,4*6C
+```
+
+`gap_ms` = 最近一段里主循环**最慢一轮**的耗时，`phase` = 那一轮最耗时的阶段：
+
+| phase | 阶段 | phase | 阶段 |
+|---|---|---|---|
+| 1 | 取码流 GetStream | 6 | 画框 |
+| 2 | 抓帧 snapshot(chn1) | 7 | RGB→YUV + SendFrame |
+| 3 | 转 image | 8 | 刷屏 show_image |
+| 4 | 识别 AI（chn2 + KPU） | 9 | 收尾（RSSI/reap/统计） |
+| 5 | 发帧（坐标/心跳） | 10 | 其它未计时部分 |
+
+两个字段都可以缺省（`$H,<seq>` 仍然合法），所以老脚本照样能跑。
+
+查看方式（不用接串口）：
+
+```bash
+python tools/usb_diag.py
+```
+
+会直接打印 `gState / RequestState / Control.state / is_connected / PortEnabled`
+以及心跳年龄、最慢一轮的耗时与阶段、>1s 卡顿次数。
+
+实测参考：无客户端连接时主循环约 40ms，最慢 149ms（AI 推理）；若出现几百毫秒
+到数秒的 `gap_ms`，`phase` 会直接指出卡在哪一步。
+
 
 ---
 

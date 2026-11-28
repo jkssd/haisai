@@ -72,6 +72,21 @@ GSTATE = {0: "IDLE", 1: "WAIT_ATTACH", 2: "DEV_ATTACHED", 3: "DISCONNECTED",
           11: "CLASS", 12: "SUSPENDED", 13: "ABORT"}
 APPLI = {0: "IDLE", 1: "START", 2: "READY", 3: "DISCONNECT"}
 
+# 与 pose_webrtc.py 里的 PH_* 常量保持一致
+PHASES = {
+    0: "未知/未测量",
+    1: "取码流 GetStream",
+    2: "抓帧 snapshot(chn1)",
+    3: "转 image",
+    4: "识别 AI (snapshot chn2 + KPU)",
+    5: "发帧 (坐标/心跳)",
+    6: "画框",
+    7: "RGB->YUV + SendFrame",
+    8: "刷屏 show_image",
+    9: "收尾 (RSSI/reap/统计)",
+    10: "其它未计时部分",
+}
+
 
 def main():
     cube = find_cube()
@@ -86,6 +101,9 @@ def main():
     bs = read(cube, lo, hi - lo) or {}
     bs2 = read(cube, usb_a, 16) or {}
     bs.update(bs2)
+    # g_target_diag is 12 bytes now; make sure it is present regardless of how
+    # the linker laid things out this build.
+    bs.update(read(cube, tgt_a, 12) or {})
     if not bs:
         print("SWD read failed")
         return
@@ -113,6 +131,16 @@ def main():
     print("  link_alive    = %s   (1=心跳新鲜)" % alive)
     print("  hb age        = %s ms" % age)
     print("  hb count      = %s" % cnt)
+
+    print("\n=== K230 主循环卡顿（心跳帧带回）===")
+    last_gap = get(bs, tgt_a + 6, 2)
+    worst_phase = b(tgt_a + 8)
+    worst_gap = get(bs, tgt_a + 9, 2)
+    stalls = b(tgt_a + 11)
+    print("  最近一轮最慢  = %s ms" % last_gap)
+    print("  历史最慢      = %s ms   阶段=%s %s"
+          % (worst_gap, worst_phase, PHASES.get(worst_phase, "?")))
+    print("  >1s 次数      = %s" % stalls)
 
     print("\n=== scalars ===")
     print("  uwTick        = %s ms" % get(bs, s["uwTick"][0], 4))

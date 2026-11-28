@@ -18,6 +18,9 @@
 static char     s_line[TARGET_LINE_MAX];
 static uint8_t  s_line_len = 0U;
 
+/* 最近一次心跳帧里的诊断字段（见 ParseHeartbeat） */
+static TargetHeartbeat_t s_hb;
+
 /* 内部工具 ------------------------------------------------------------------*/
 static uint8_t HexVal(char c)
 {
@@ -166,9 +169,13 @@ static uint8_t ParseLine(const char *line, TargetInfo_t *out)
 }
 
 /**
-  * @brief 解析心跳帧 "$H,<seq>*<CS>"
+  * @brief 解析心跳帧 "$H,<seq>[,<gap_ms>[,<phase>]]*<CS>"
   * @details 与坐标帧共用 '$' 起帧与异或校验，只是载荷不同。
-  *          载荷必须是纯数字，且紧贴 '*'，避免把 "$H,1x*.." 之类当合法帧。
+  *          seq 之后的可选字段是 K230 附带的诊断信息：
+  *            gap_ms = 上一段时间里主循环最慢的一轮耗时
+  *            phase  = 那一轮里最耗时的阶段编号（0=未知）
+  *          这样不用接串口，STM32 就能把"K230 为什么卡顿"带回给我们看。
+  *          可选字段允许缺省，老格式 "$H,<seq>" 仍然合法。
   * @retval 1=合法心跳
   */
 static uint8_t ParseHeartbeat(const char *line)
@@ -177,7 +184,8 @@ static uint8_t ParseHeartbeat(const char *line)
   const char *p;
   uint8_t  hi, lo, calc = 0U;
   uint8_t  len = 0U;
-  uint16_t seq;
+  uint16_t v;
+  uint8_t  field;
 
   while (line[len] != '\0' && len < TARGET_LINE_MAX) { len++; }
   if (len < 7U) { return 0U; }            /* 最短 "$H,0*1E" */
@@ -198,11 +206,33 @@ static uint8_t ParseHeartbeat(const char *line)
   for (p = &line[1]; p < star; p++) { calc ^= (uint8_t)(*p); }
   if (calc != (uint8_t)((hi << 4) | lo)) { return 0U; }
 
-  /* 载荷：$ 之后是 "H,<digits>"，数字后必须正好是 '*' */
-  p = ParseUint(&line[3], &seq);
-  if (p == NULL || p != star) { return 0U; }
+  /* 载荷：$ 之后是 "H,<digits>[,<digits>[,<digits>]]"，最后一个数字紧贴 '*' */
+  p = &line[3];
+  s_hb.seq = 0U;
+  s_hb.gap_ms = 0U;
+  s_hb.phase = 0U;
 
-  return 1U;
+  for (field = 0U; field < 3U; field++)
+  {
+    p = ParseUint(p, &v);
+    if (p == NULL) { return 0U; }        /* 必须至少有一个数字 */
+
+    if (field == 0U)      { s_hb.seq = v; }
+    else if (field == 1U) { s_hb.gap_ms = v; }
+    else                  { s_hb.phase = (uint8_t)((v > 255U) ? 255U : v); }
+
+    if (p == star) { return 1U; }        /* 正常结束 */
+    if (*p != ',') { return 0U; }        /* 只能是 ',' 或 '*' */
+    p++;
+    if (p == star) { return 0U; }        /* 逗号后必须有数字 */
+  }
+
+  return 0U;                             /* 字段太多 */
+}
+
+const TargetHeartbeat_t *Protocol_Target_LastHeartbeat(void)
+{
+  return &s_hb;
 }
 
 /* 对外接口 ------------------------------------------------------------------*/

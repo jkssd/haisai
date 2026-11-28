@@ -147,11 +147,13 @@ def parse(line):
     return [parse_segment(s) for s in segs]
 
 
-HB = "HB"   # marker for a parsed heartbeat, mirrors TARGET_PARSE_HEARTBEAT
 
 
 def parse_heartbeat(line):
-    """Parse '$H,<seq>*<CS>' -> HB or None (mirrors ParseHeartbeat in C)."""
+    """Parse '$H,<seq>[,<gap_ms>[,<phase>]]*<CS>' -> (seq, gap, phase) or None.
+
+    Mirrors ParseHeartbeat in C: 1..3 numeric fields, last one flush against '*'.
+    """
     if len(line) < 7 or len(line) >= LINE_MAX:
         return None
     if not line.startswith("$H,"):
@@ -167,10 +169,14 @@ def parse_heartbeat(line):
         calc ^= ord(line[k])
     if calc != ((hi << 4) | lo):
         return None
-    digits = line[3:star]
-    if not digits or not digits.isdigit():
+    fields = line[3:star].split(",")
+    if not (1 <= len(fields) <= 3):
         return None
-    return HB
+    for f in fields:
+        if not f or not f.isdigit():
+            return None
+    vals = [int(f) for f in fields] + [0, 0]
+    return (vals[0], vals[1], vals[2])
 
 
 class StreamParser(object):
@@ -215,7 +221,7 @@ class StreamParser(object):
 
     def feed_frames(self, text):
         """Same as feed_str but only coordinate frames (drop heartbeats)."""
-        return [r for r in self.feed_str(text) if r is not HB]
+        return [r for r in self.feed_str(text) if not isinstance(r, tuple)]
 
 
 def main():
@@ -304,7 +310,7 @@ def main():
 
     for seq in (0, 1, 9, 99):
         line = hb(seq)
-        good = parse_heartbeat(line) is HB
+        good = parse_heartbeat(line) is not None
         ok &= good
         print("  %-22s %-12s %s" % ("hb seq=%d" % seq, line, "OK" if good else "FAIL"))
 
@@ -325,8 +331,8 @@ def main():
               + frame + "\r\n" + hb(3) + "\r\n" + frame + "\r\n")
     p = StreamParser()
     all_msgs = p.feed_str(stream)
-    n_hb = sum(1 for m in all_msgs if m is HB)
-    frames = [m for m in all_msgs if m is not HB]
+    n_hb = sum(1 for m in all_msgs if isinstance(m, tuple))
+    frames = [m for m in all_msgs if not isinstance(m, tuple)]
     good = (n_hb == 3) and (len(frames) == 2) and (frames[-1] == expect)
     ok &= good
     print("  heartbeats=%d frames=%d %s"
